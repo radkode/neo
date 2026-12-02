@@ -14,7 +14,7 @@ import { GitErrors, isNotGitRepository } from '@/utils/git-errors.js';
 import { getRuntimeContext } from '@/utils/runtime-context.js';
 import { emitJson } from '@/utils/output.js';
 import { runAction } from '@/utils/run-action.js';
-import { parseWorktreeList, type WorktreeInfo } from './utils.js';
+import { parseWorktreeList, pathExists, type WorktreeInfo } from './utils.js';
 
 export interface PullRequestInfo {
   number: number;
@@ -32,6 +32,8 @@ export interface WorktreeFacts {
   /** Lives outside the main worktree, e.g. one another tool manages. */
   outsideRepo: boolean;
   isDirty: boolean;
+  /** A rebase, merge, cherry-pick, revert or bisect is paused in it. */
+  operationInProgress: boolean;
   inUse: boolean;
   onDefaultBranch: boolean;
   patchEquivalent: boolean;
@@ -49,6 +51,9 @@ export function classifyWorktree(facts: WorktreeFacts): PruneVerdict {
   if (facts.outsideRepo) return { action: 'keep', reason: 'outside this repository' };
   if (facts.isLocked) return { action: 'keep', reason: 'locked' };
   if (facts.isDirty) return { action: 'keep', reason: 'uncommitted or untracked changes' };
+  if (facts.operationInProgress) {
+    return { action: 'keep', reason: 'a rebase, merge or bisect is in progress' };
+  }
   if (facts.inUse) return { action: 'keep', reason: 'a process is running inside it' };
 
   const openPr = facts.pullRequests?.find((pr) => pr.state === 'OPEN');
@@ -81,6 +86,7 @@ interface PruneOptions {
 interface PrunePlanEntry {
   path: string;
   branch: string | null;
+  head: string;
   verdict: PruneVerdict;
 }
 
@@ -95,12 +101,41 @@ async function gitSucceeds(args: string[]): Promise<boolean> {
 }
 
 async function resolveDefaultRef(): Promise<{ ref: string; branch: string }> {
+  let branch = 'main';
   try {
     const ref = await git(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-    return { ref, branch: ref.replace('refs/remotes/origin/', '') };
+    branch = ref.replace('refs/remotes/origin/', '');
   } catch {
-    return { ref: 'refs/remotes/origin/main', branch: 'main' };
+    const remote = await git(['ls-remote', '--symref', 'origin', 'HEAD']).catch(() => '');
+    branch = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(remote)?.[1] ?? branch;
   }
+  return { ref: `refs/remotes/origin/${branch}`, branch };
+}
+
+/** owner/repo of origin on GitHub, or null when origin is not a GitHub remote. */
+async function originGitHubRepo(): Promise<string | null> {
+  const url = await git(['remote', 'get-url', 'origin']).catch(() => '');
+  const match = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url);
+  return match ? `${match[1]}/${match[2]}` : null;
+}
+
+const OPERATION_MARKERS = [
+  'rebase-merge',
+  'rebase-apply',
+  'MERGE_HEAD',
+  'CHERRY_PICK_HEAD',
+  'REVERT_HEAD',
+  'BISECT_LOG',
+];
+
+async function operationInProgress(worktreePath: string): Promise<boolean> {
+  const paths = await git(
+    ['rev-parse', '--path-format=absolute', ...OPERATION_MARKERS.flatMap((m) => ['--git-path', m])],
+    worktreePath
+  ).catch(() => null);
+  if (paths === null) return true;
+  const exists = await Promise.all(paths.split('\n').map((path) => pathExists(path)));
+  return exists.some(Boolean);
 }
 
 async function canonicalPath(path: string): Promise<string> {
@@ -150,20 +185,26 @@ async function ghAvailable(): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-async function findPullRequests(wt: WorktreeInfo): Promise<GhPr[]> {
+const PR_LIMIT = 100;
+
+async function findPullRequests(wt: WorktreeInfo, repo: string): Promise<GhPr[]> {
   const selector = wt.branch ? ['--head', wt.branch] : ['--search', wt.head];
   const { stdout } = await execa('gh', [
     'pr',
     'list',
+    '--repo',
+    repo,
     '--state',
     'all',
     '--limit',
-    '20',
+    String(PR_LIMIT),
     '--json',
     'number,state,headRefOid',
     ...selector,
   ]);
-  return JSON.parse(stdout) as GhPr[];
+  const prs = JSON.parse(stdout) as GhPr[];
+  if (prs.length >= PR_LIMIT) throw new Error('PR list may be truncated');
+  return prs;
 }
 
 async function prContainsHead(pr: GhPr, head: string): Promise<boolean> {
@@ -177,6 +218,11 @@ async function prContainsHead(pr: GhPr, head: string): Promise<boolean> {
 }
 
 async function patchEquivalent(defaultRef: string, head: string): Promise<boolean> {
+  // git cherry skips merge commits, so a merge's own resolution would go unchecked.
+  const merges = await git(['rev-list', '--merges', '--count', `${defaultRef}..${head}`]).catch(
+    () => null
+  );
+  if (merges !== '0') return false;
   const out = await git(['cherry', defaultRef, head]).catch(() => null);
   if (!out) return false;
   return out.split('\n').every((line) => line.startsWith('- '));
@@ -184,7 +230,7 @@ async function patchEquivalent(defaultRef: string, head: string): Promise<boolea
 
 async function gatherFacts(
   wt: WorktreeInfo & { isPrunable: boolean },
-  ctx: { defaultRef: string; mainRoot: string; cwds: string[] | null; github: boolean }
+  ctx: { defaultRef: string; mainRoot: string; cwds: string[] | null; githubRepo: string | null }
 ): Promise<WorktreeFacts> {
   const root = await canonicalPath(wt.path);
   const status = await execa(
@@ -203,9 +249,9 @@ async function gatherFacts(
   const equivalent = onDefaultBranch ? false : await patchEquivalent(ctx.defaultRef, wt.head);
 
   let pullRequests: PullRequestInfo[] | null = null;
-  if (ctx.github) {
+  if (ctx.githubRepo) {
     try {
-      const prs = await findPullRequests(wt);
+      const prs = await findPullRequests(wt, ctx.githubRepo);
       pullRequests = [];
       for (const pr of prs) {
         const containsHead = pr.state === 'OPEN' ? false : await prContainsHead(pr, wt.head);
@@ -224,6 +270,7 @@ async function gatherFacts(
     isPrunable: wt.isPrunable,
     outsideRepo: !isInside(root, ctx.mainRoot),
     isDirty,
+    operationInProgress: await operationInProgress(wt.path),
     inUse,
     onDefaultBranch,
     patchEquivalent: equivalent,
@@ -279,12 +326,21 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
     const candidates = linked.filter((wt) => !wt.isPrunable);
 
     const github = options.github !== false && candidates.length > 0 && (await ghAvailable());
+    const githubRepo = github ? await originGitHubRepo() : null;
+    const protectedBranches = new Set([defaultBranch, 'main', 'master']);
     const cwds = candidates.length > 0 ? await listProcessCwds() : [];
 
     const plan: PrunePlanEntry[] = [];
+    let githubFailures = 0;
     for (const wt of candidates) {
-      const facts = await gatherFacts(wt, { defaultRef, mainRoot, cwds, github });
-      plan.push({ path: wt.path, branch: wt.branch, verdict: classifyWorktree(facts) });
+      const facts = await gatherFacts(wt, { defaultRef, mainRoot, cwds, githubRepo });
+      if (facts.pullRequests === null) githubFailures += 1;
+      plan.push({
+        path: wt.path,
+        branch: wt.branch,
+        head: wt.head,
+        verdict: classifyWorktree(facts),
+      });
     }
 
     const removals = plan.filter((entry) => entry.verdict.action === 'remove');
@@ -293,7 +349,7 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
     let apply = rtCtx.yes;
     if (!apply && (removals.length > 0 || staleMetadata > 0) && !rtCtx.nonInteractive) {
       apply = await confirmPrompt({
-        message: `Remove ${removals.length} worktree(s)?`,
+        message: `Remove ${removals.length} worktree(s)${staleMetadata > 0 ? ` and ${staleMetadata} stale record(s)` : ''}?`,
         default: false,
       });
     }
@@ -303,14 +359,18 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
 
     if (apply) {
       for (const entry of removals) {
-        const head = (await git(['rev-parse', 'HEAD'], entry.path).catch(() => null)) ?? '';
+        const head = await git(['rev-parse', 'HEAD'], entry.path).catch(() => null);
+        if (head !== entry.head) {
+          failed.push({ path: entry.path, error: 'HEAD moved since it was checked' });
+          continue;
+        }
         const result = await execa('git', ['worktree', 'remove', entry.path], { reject: false });
         if (result.exitCode !== 0) {
           failed.push({ path: entry.path, error: result.stderr.trim() });
           continue;
         }
         let branchDeleted = false;
-        if (entry.branch && entry.branch !== defaultBranch && head) {
+        if (entry.branch && !protectedBranches.has(entry.branch)) {
           // Compare-and-delete: only if the branch still points at the commit we checked.
           branchDeleted = await gitSucceeds([
             'update-ref',
@@ -322,19 +382,30 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
         removed.push({ path: entry.path, branch: entry.branch, branchDeleted });
       }
       if (staleMetadata > 0) {
-        await execa('git', ['worktree', 'prune'], { reject: false });
+        const pruned = await execa('git', ['worktree', 'prune'], { reject: false });
+        if (pruned.exitCode !== 0) {
+          failed.push({ path: '(stale worktree records)', error: pruned.stderr.trim() });
+        }
       }
     }
 
     if (rtCtx.format !== 'json') {
       if (!apply) {
         ui.muted(
-          removals.length > 0 ? 'Dry run. Re-run with --yes to remove.' : 'Nothing to prune.'
+          removals.length > 0 || staleMetadata > 0
+            ? 'Dry run. Re-run with --yes to remove.'
+            : 'Nothing to prune.'
         );
       } else {
         for (const entry of removed) {
           ui.success(
-            `Removed ${entry.path}${entry.branchDeleted ? ` and branch ${entry.branch}` : ''}`
+            `Removed ${entry.path}${
+              entry.branchDeleted
+                ? ` and branch ${entry.branch}`
+                : entry.branch
+                  ? ` (kept branch ${entry.branch})`
+                  : ''
+            }`
           );
         }
         for (const entry of failed) ui.error(`Could not remove ${entry.path}: ${entry.error}`);
@@ -346,7 +417,7 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
       command: 'git.worktree.prune',
       applied: apply,
       defaultBranch,
-      githubChecked: github,
+      githubChecked: githubRepo !== null && githubFailures === 0,
       plan: plan.map((entry) => ({
         path: entry.path,
         branch: entry.branch,

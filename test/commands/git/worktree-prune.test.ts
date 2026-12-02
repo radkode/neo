@@ -10,6 +10,7 @@ function facts(overrides: Partial<WorktreeFacts> = {}): WorktreeFacts {
     isPrunable: false,
     outsideRepo: false,
     isDirty: false,
+    operationInProgress: false,
     inUse: false,
     onDefaultBranch: false,
     patchEquivalent: false,
@@ -67,6 +68,7 @@ describe('classifyWorktree', () => {
   it.each([
     ['locked', { isLocked: true }],
     ['uncommitted or untracked changes', { isDirty: true }],
+    ['a rebase, merge or bisect is in progress', { operationInProgress: true }],
     ['a process is running inside it', { inUse: true }],
   ] as const)('keeps a merged worktree that is %s', (reason, override) => {
     expect(classifyWorktree(facts({ onDefaultBranch: true, ...override }))).toEqual({

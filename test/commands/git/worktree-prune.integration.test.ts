@@ -73,13 +73,27 @@ async function fixture() {
   // rebased: same patch landed on main under a different commit
   await add('rebased');
   await commit(wt('rebased'), 'rebased.txt', 'rebased\n');
+  // evil-merge: every plain commit is on main, but its merge commit adds work found nowhere else
+  await add('evil-merge');
+  await commit(wt('evil-merge'), 'evil-a.txt', 'a\n');
+  await git(repo, 'branch', 'evil-side', 'main');
+  await git(repo, 'worktree', 'add', '-q', wt('evil-side'), 'evil-side');
+  await commit(wt('evil-side'), 'evil-b.txt', 'b\n');
+  await git(wt('evil-merge'), 'merge', '-q', '--no-ff', '--no-commit', 'evil-side');
+  await writeFile(join(wt('evil-merge'), 'only-in-merge.txt'), 'unique\n');
+  await git(wt('evil-merge'), 'add', 'only-in-merge.txt');
+  await git(wt('evil-merge'), 'commit', '-q', '--no-edit');
+  await git(repo, 'worktree', 'remove', wt('evil-side'));
+
   await git(repo, 'merge', '-q', '--ff-only', 'merged');
   await git(repo, 'cherry-pick', 'rebased');
+  await git(repo, 'cherry-pick', 'evil-merge^1', 'evil-side');
   await git(repo, 'push', '-q', 'origin', 'main');
 
-  for (const name of ['dirty', 'untracked', 'locked', 'busy']) {
+  for (const name of ['dirty', 'untracked', 'locked', 'busy', 'bisecting']) {
     await add(name);
   }
+  await git(wt('bisecting'), 'bisect', 'start');
   await writeFile(join(wt('dirty'), 'base.txt'), 'edited\n');
   await writeFile(join(wt('untracked'), 'new.txt'), 'new\n');
   await git(repo, 'worktree', 'lock', wt('locked'));
@@ -118,6 +132,8 @@ describe('neo git worktree prune (real repository)', () => {
       untracked: 'keep',
       locked: 'keep',
       busy: 'keep',
+      bisecting: 'keep',
+      'evil-merge': 'keep',
       unmerged: 'keep',
     });
     expect(existsSync(wt('merged'))).toBe(true);
@@ -135,10 +151,28 @@ describe('neo git worktree prune (real repository)', () => {
     ]);
     expect(existsSync(wt('merged'))).toBe(false);
     expect(existsSync(wt('rebased'))).toBe(false);
-    for (const kept of ['dirty', 'untracked', 'locked', 'busy', 'unmerged']) {
+    for (const kept of [
+      'dirty',
+      'untracked',
+      'locked',
+      'busy',
+      'bisecting',
+      'evil-merge',
+      'unmerged',
+    ]) {
       expect(existsSync(wt(kept))).toBe(true);
     }
     const branches = (await git(repo, 'branch', '--format=%(refname:short)')).split('\n').sort();
-    expect(branches).toEqual(['busy', 'dirty', 'locked', 'main', 'unmerged', 'untracked']);
+    expect(branches).toEqual([
+      'bisecting',
+      'busy',
+      'dirty',
+      'evil-merge',
+      'evil-side',
+      'locked',
+      'main',
+      'unmerged',
+      'untracked',
+    ]);
   }, 60_000);
 });
