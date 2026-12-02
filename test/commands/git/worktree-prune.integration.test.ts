@@ -1,0 +1,144 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execa } from 'execa';
+import { createTempDir, type TempDir } from '../../utils/test-helpers.js';
+
+const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const cliPath = join(repoRoot, 'src', 'cli.ts');
+const tsxImport = import.meta.resolve('tsx');
+
+let tempDir: TempDir;
+let sleeper: ChildProcess | null = null;
+
+const env: NodeJS.ProcessEnv = {
+  ...process.env,
+  CI: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+  NO_COLOR: '1',
+  TSX_TSCONFIG_PATH: join(repoRoot, 'tsconfig.json'),
+};
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) {
+  delete env[name];
+}
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execa('git', args, { cwd, env });
+  return stdout.trim();
+}
+
+async function commit(cwd: string, file: string, content: string): Promise<void> {
+  await writeFile(join(cwd, file), content);
+  await git(cwd, 'add', file);
+  await git(cwd, 'commit', '-q', '-m', `change ${file}`);
+}
+
+async function prune(repo: string, ...flags: string[]) {
+  const { stdout } = await execa(
+    process.execPath,
+    ['--import', tsxImport, cliPath, '--json', 'git', 'worktree', 'prune', '--no-github', ...flags],
+    { cwd: repo, env }
+  );
+  return JSON.parse(stdout) as {
+    applied: boolean;
+    plan: Array<{ path: string; action: string; reason: string }>;
+    removed: Array<{ path: string; branch: string | null; branchDeleted: boolean }>;
+  };
+}
+
+/** Real repo with an origin and one linked worktree per case. */
+async function fixture() {
+  const origin = join(tempDir.path, 'origin.git');
+  const repo = join(tempDir.path, 'repo');
+  await execa('git', ['init', '-q', '--bare', '--initial-branch=main', origin], { env });
+  await execa('git', ['clone', '-q', origin, repo], { env });
+  await git(repo, 'config', 'user.name', 'Neo Test');
+  await git(repo, 'config', 'user.email', 'neo@example.com');
+  await git(repo, 'switch', '-q', '-c', 'main');
+  await commit(repo, 'base.txt', 'base\n');
+  await git(repo, 'push', '-q', '-u', 'origin', 'main');
+  await git(repo, 'remote', 'set-head', 'origin', 'main');
+
+  const wt = (name: string) => join(repo, '.worktrees', name);
+  const add = (name: string) => git(repo, 'worktree', 'add', '-q', '-b', name, wt(name), 'main');
+
+  // merged: fast-forwarded onto main
+  await add('merged');
+  await commit(wt('merged'), 'merged.txt', 'merged\n');
+  // rebased: same patch landed on main under a different commit
+  await add('rebased');
+  await commit(wt('rebased'), 'rebased.txt', 'rebased\n');
+  await git(repo, 'merge', '-q', '--ff-only', 'merged');
+  await git(repo, 'cherry-pick', 'rebased');
+  await git(repo, 'push', '-q', 'origin', 'main');
+
+  for (const name of ['dirty', 'untracked', 'locked', 'busy']) {
+    await add(name);
+  }
+  await writeFile(join(wt('dirty'), 'base.txt'), 'edited\n');
+  await writeFile(join(wt('untracked'), 'new.txt'), 'new\n');
+  await git(repo, 'worktree', 'lock', wt('locked'));
+  await add('unmerged');
+  await commit(wt('unmerged'), 'unmerged.txt', 'unmerged\n');
+
+  sleeper = spawn('sleep', ['60'], { cwd: wt('busy'), stdio: 'ignore' });
+
+  return { repo, wt };
+}
+
+describe('neo git worktree prune (real repository)', () => {
+  beforeEach(async () => {
+    tempDir = await createTempDir('neo-worktree-prune-');
+  });
+
+  afterEach(async () => {
+    sleeper?.kill();
+    sleeper = null;
+    await tempDir.cleanup();
+  });
+
+  it('dry run plans removal of merged worktrees only and changes nothing', async () => {
+    const { repo, wt } = await fixture();
+
+    const result = await prune(repo);
+
+    expect(result.applied).toBe(false);
+    const actions = Object.fromEntries(
+      result.plan.map((entry) => [entry.path.split('/').pop(), entry.action])
+    );
+    expect(actions).toEqual({
+      merged: 'remove',
+      rebased: 'remove',
+      dirty: 'keep',
+      untracked: 'keep',
+      locked: 'keep',
+      busy: 'keep',
+      unmerged: 'keep',
+    });
+    expect(existsSync(wt('merged'))).toBe(true);
+  }, 60_000);
+
+  it('--yes removes merged worktrees and their branches and keeps the rest', async () => {
+    const { repo, wt } = await fixture();
+
+    const result = await prune(repo, '--yes');
+
+    expect(result.applied).toBe(true);
+    expect(result.removed.map((entry) => [entry.branch, entry.branchDeleted]).sort()).toEqual([
+      ['merged', true],
+      ['rebased', true],
+    ]);
+    expect(existsSync(wt('merged'))).toBe(false);
+    expect(existsSync(wt('rebased'))).toBe(false);
+    for (const kept of ['dirty', 'untracked', 'locked', 'busy', 'unmerged']) {
+      expect(existsSync(wt(kept))).toBe(true);
+    }
+    const branches = (await git(repo, 'branch', '--format=%(refname:short)')).split('\n').sort();
+    expect(branches).toEqual(['busy', 'dirty', 'locked', 'main', 'unmerged', 'untracked']);
+  }, 60_000);
+});

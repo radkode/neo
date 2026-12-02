@@ -43,6 +43,7 @@ For one-off commits outside this flow, use `neo git commit` (interactive convent
 | Start a new branch              | `neo work start <name>`                          | `git checkout -b`                                |
 | Ship a finished branch          | `neo work ship`                                  | push + `gh pr create` manually                   |
 | Clean up after merge            | `neo work finish`                                | `git checkout main && git pull && git branch -D` |
+| Remove stale merged worktrees   | `neo git worktree prune` (`--yes` to apply)      | `git worktree remove --force` by hand            |
 | Verify the repo is healthy      | `neo verify` / `neo doctor`                      | ad-hoc checks                                    |
 
 ## Agent patterns
