@@ -1,5 +1,11 @@
 # @radkode/neo
 
+## 1.13.1
+
+### Patch Changes
+
+- [#109](https://github.com/radkode/neo/pull/109) [`dc5cf16`](https://github.com/radkode/neo/commit/dc5cf1641c57c07ade3f057a473ae64becba1c9e) Thanks [@jacekradko](https://github.com/jacekradko)! - `neo git worktree prune` keeps a worktree that holds another worktree under its path. Removing the parent used to delete the nested one as ignored files, skipping its own dirty, locked, in-use and open-PR checks. When some removals fail, `--json` now prints one document (with `ok: false` and the `failed` list) and exits 1, instead of following it with a second error object.
+
 ## 1.13.0
 
 ### Minor Changes
