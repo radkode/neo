@@ -151,7 +151,7 @@ export async function executeWorkFinish(
   }
   if (mergedOnRemote === null && !options.force) {
     throw new Error(
-      `Could not confirm ${branch} is merged (no PR found and not an ancestor of origin/${base}). Pass --force to finish anyway.`
+      `Could not confirm ${branch} is merged (${evidence.reason ?? `no PR found and not an ancestor of origin/${base}`})${evidence.prUrl ? ` (${evidence.prUrl})` : ''}. Pass --force to finish anyway.`
     );
   }
 

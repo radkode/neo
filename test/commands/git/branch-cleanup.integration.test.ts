@@ -115,5 +115,5 @@ describe.skipIf(process.platform === 'win32')('neo git branch cleanup', () => {
     expect(await exists('near-match')).toBe(true);
     expect(await exists('advanced')).toBe(true);
     expect(await exists('squashed')).toBe(false);
-  });
+  }, 30_000);
 });

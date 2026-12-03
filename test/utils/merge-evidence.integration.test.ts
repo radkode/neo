@@ -6,6 +6,7 @@ import { deleteBranchAt, findMergeEvidence } from '../../src/utils/merge-evidenc
 import { createTempDir, type TempDir } from './test-helpers.js';
 
 interface Pr {
+  number?: number;
   state: string;
   url: string;
   headRefOid: string;
@@ -15,7 +16,8 @@ interface Pr {
 let tempDir: TempDir;
 let repo: string;
 let ghFixtures: string;
-const savedPath = process.env['PATH'];
+const isolatedEnv = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'] as const;
+const savedEnv = Object.fromEntries(isolatedEnv.map((name) => [name, process.env[name]]));
 
 async function git(args: string[], cwd = repo): Promise<string> {
   const { stdout } = await execa('git', args, { cwd });
@@ -54,7 +56,9 @@ beforeAll(async () => {
     `#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "--head" ]; then b="$2"; fi; shift; done\ncat "${ghFixtures}/$b.json" 2>/dev/null || exit 1\n`
   );
   await chmod(gh, 0o755);
-  process.env['PATH'] = `${bin}${delimiter}${savedPath ?? ''}`;
+  process.env['PATH'] = `${bin}${delimiter}${savedEnv['PATH'] ?? ''}`;
+  process.env['GIT_CONFIG_GLOBAL'] = '/dev/null';
+  process.env['GIT_CONFIG_NOSYSTEM'] = '1';
 
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) {
     delete process.env[name];
@@ -66,14 +70,17 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  process.env['PATH'] = savedPath;
+  for (const name of isolatedEnv) {
+    if (savedEnv[name] === undefined) delete process.env[name];
+    else process.env[name] = savedEnv[name];
+  }
   await tempDir.cleanup();
 });
 
-async function branchWithCommits(name: string, count: number): Promise<string[]> {
+async function branchWithCommits(name: string, count: number, label = name): Promise<string[]> {
   await git(['switch', '-q', '-c', name, 'main']);
   const tips: string[] = [];
-  for (let i = 0; i < count; i++) tips.push(await commit(`${name}-${i}.txt`, `${name} ${i}\n`));
+  for (let i = 0; i < count; i++) tips.push(await commit(`${name}-${i}.txt`, `${label} ${i}\n`));
   await git(['switch', '-q', 'main']);
   return tips;
 }
@@ -112,7 +119,8 @@ describe.skipIf(process.platform === 'win32')('findMergeEvidence', () => {
   it('refuses a reused branch name whose merged PR was an unrelated commit', async () => {
     const [oldTip] = await branchWithCommits('reused', 1);
     await git(['branch', '-D', 'reused']);
-    await branchWithCommits('reused', 1);
+    const [newTip] = await branchWithCommits('reused', 1, 'reused again');
+    expect(newTip).not.toBe(oldTip);
     await setPrs('reused', [merged(oldTip!)]);
     expect((await findMergeEvidence('reused', 'main', 'main', repo)).merged).toBe(false);
   });
@@ -143,6 +151,32 @@ describe.skipIf(process.platform === 'win32')('findMergeEvidence', () => {
       merged: false,
       reason: 'its PR is open',
     });
+  });
+
+  it('fetches a merged PR head that only the remote has', async () => {
+    const origin = join(tempDir.path, 'origin.git');
+    const other = join(tempDir.path, 'other');
+    await git(['init', '-q', '--bare', origin], tempDir.path);
+    await git(['remote', 'add', 'origin', origin]);
+    const [tip] = await branchWithCommits('updated', 1);
+    await git(['push', '-q', 'origin', 'main', 'updated']);
+    await git(['clone', '-q', '--branch', 'updated', origin, other], tempDir.path);
+    await git(['config', 'user.name', 'Other'], other);
+    await git(['config', 'user.email', 'other@example.com'], other);
+    const remoteHead = await commit('suggestion.txt', 'applied on GitHub\n', other);
+    await git(['push', '-q', 'origin', 'HEAD:refs/pull/9/head'], other);
+    await expect(git(['cat-file', '-e', `${remoteHead}^{commit}`])).rejects.toThrow();
+
+    await setPrs('updated', [{ ...merged(remoteHead), number: 9 }]);
+    expect(await findMergeEvidence('updated', 'main', 'main', repo)).toMatchObject({
+      merged: true,
+      tip,
+    });
+
+    await setPrs('updated', [{ ...merged('e'.repeat(40)), number: 99 }]);
+    const missing = await findMergeEvidence('updated', 'main', 'main', repo);
+    expect(missing.merged).toBeNull();
+    expect(missing.reason).toContain('could not be fetched');
   });
 
   it('reports no evidence for a near-duplicate patch when GitHub knows no PR', async () => {
