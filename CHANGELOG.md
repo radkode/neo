@@ -1,5 +1,15 @@
 # @radkode/neo
 
+## 1.14.0
+
+### Minor Changes
+
+- [#112](https://github.com/radkode/neo/pull/112) [`f5d892e`](https://github.com/radkode/neo/commit/f5d892e040deb6d48906d8f5c12328e8c38e220d) Thanks [@jacekradko](https://github.com/jacekradko)! - `neo gh pr create` and `neo pr` no longer post the repository's PR template as the PR body under `--yes`, `--json` or in non-interactive runs unless you pass the new `--use-template` flag. Template lookup now skips templates that are symlinks, resolve outside the repository, or are larger than 64 KiB, so a cloned repository cannot make neo publish a local file in a PR body.
+
+### Patch Changes
+
+- [#97](https://github.com/radkode/neo/pull/97) [`a3a7d37`](https://github.com/radkode/neo/commit/a3a7d3781b3b6620c1e0466b8bdecc7744827f6e) Thanks [@jacekradko](https://github.com/jacekradko)! - Refuse symlinked agent context paths, bind `.neo` discovery to the Git root, and write `contexts.json` and `config.json` through an exclusive no-follow temporary file so agent context writes cannot overwrite files outside the repository.
+
 ## 1.13.1
 
 ### Patch Changes
