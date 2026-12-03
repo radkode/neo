@@ -1,18 +1,29 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
-vi.mock('node:fs/promises', () => ({ readFile: vi.fn() }));
+vi.mock('node:fs/promises', () => ({ readFile: vi.fn(), readdir: vi.fn() }));
 
 const fetchMock = vi.fn<typeof fetch>();
 const commit = '0123456789abcdef0123456789abcdef01234567';
-let publishRelease: () => Promise<void>;
+const manifest = { name: '@radkode/neo', version: '2.0.0', scripts: { build: 'tsc' } };
+const tarballBytes = Buffer.from('packed tarball bytes');
+const integrity = `sha512-${createHash('sha512').update(tarballBytes).digest('base64')}`;
+const otherIntegrity = `sha512-${createHash('sha512').update('something else').digest('base64')}`;
+const tarball = '/tmp/package/radkode-neo-2.0.0.tgz';
+
+type Script = {
+  publishToNpm: (dir?: string) => Promise<void>;
+  createGitHubRelease: () => Promise<void>;
+  main: (argv: string[]) => Promise<void>;
+};
+let script: Script;
 
 beforeAll(async () => {
-  const script = new URL('../scripts/publish-release.mjs', import.meta.url);
-  ({ publishRelease } = await import(script.href));
+  script = await import(new URL('../scripts/publish-release.mjs', import.meta.url).href);
 });
 
 beforeEach(() => {
@@ -20,9 +31,15 @@ beforeEach(() => {
   vi.stubEnv('GITHUB_REPOSITORY', 'radkode/neo');
   vi.stubEnv('GITHUB_SHA', commit);
   vi.stubEnv('GH_TOKEN', 'fixture-token');
+  vi.stubEnv('PACKAGE_INTEGRITY', integrity);
   vi.stubGlobal('fetch', fetchMock);
   vi.spyOn(console, 'log').mockImplementation(() => {});
-  vi.mocked(readFile).mockResolvedValue(JSON.stringify({ name: '@radkode/neo', version: '2.0.0' }));
+  vi.mocked(readFile).mockImplementation(async (path) =>
+    path === tarball ? tarballBytes : JSON.stringify(manifest)
+  );
+  vi.mocked(readdir).mockResolvedValue(['radkode-neo-2.0.0.tgz'] as never);
+  vi.mocked(execFileSync).mockImplementation(((command: string) =>
+    command === 'tar' ? JSON.stringify(manifest) : '') as never);
 });
 
 afterEach(() => {
@@ -31,16 +48,124 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('release publication', () => {
-  it('publishes a missing version before creating its tag and GitHub release at the publishing commit', async () => {
+const npmCalls = () => vi.mocked(execFileSync).mock.calls.filter(([command]) => command === 'npm');
+
+describe('publish-release npm mode', () => {
+  it('publishes the verified tarball itself, with lifecycle scripts off', async () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
-    await publishRelease();
-    expect(execFileSync).toHaveBeenNthCalledWith(1, 'npm', ['publish', '--access', 'public'], {
-      stdio: 'inherit',
-    });
+    await script.publishToNpm('/tmp/package');
+    expect(execFileSync).toHaveBeenNthCalledWith(
+      1,
+      'tar',
+      ['-xzOf', tarball, 'package/package.json'],
+      { encoding: 'utf8' }
+    );
     expect(execFileSync).toHaveBeenNthCalledWith(
       2,
+      'npm',
+      ['publish', tarball, '--access', 'public', '--ignore-scripts'],
+      { stdio: 'inherit' }
+    );
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://registry.npmjs.org/%40radkode%2Fneo/2.0.0');
+  });
+
+  it('refuses a tarball whose bytes do not match the packed integrity', async () => {
+    vi.stubEnv('PACKAGE_INTEGRITY', otherIntegrity);
+    await expect(script.publishToNpm('/tmp/package')).rejects.toThrow('does not match the packed');
+    expect(execFileSync).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a tarball whose package.json differs from the committed one', async () => {
+    vi.mocked(execFileSync).mockImplementation(((command: string) =>
+      command === 'tar'
+        ? JSON.stringify({ ...manifest, scripts: { ...manifest.scripts, prepublishOnly: 'x' } })
+        : '') as never);
+    await expect(script.publishToNpm('/tmp/package')).rejects.toThrow(
+      'differs from the committed package.json'
+    );
+    expect(npmCalls()).toHaveLength(0);
+  });
+
+  it.each([[[]], [['a.tgz', 'nested/b.tgz']]])(
+    'refuses unless exactly one tarball was downloaded (%j)',
+    async (entries) => {
+      vi.mocked(readdir).mockResolvedValue(entries as never);
+      await expect(script.publishToNpm('/tmp/package')).rejects.toThrow(
+        'Expected exactly one .tgz'
+      );
+      expect(execFileSync).not.toHaveBeenCalled();
+    }
+  );
+
+  it('finds the tarball inside a nested download directory', async () => {
+    vi.mocked(readdir).mockResolvedValue(['npm-package/radkode-neo-2.0.0.tgz'] as never);
+    vi.mocked(readFile).mockImplementation(async (path) =>
+      path === '/tmp/package/npm-package/radkode-neo-2.0.0.tgz'
+        ? tarballBytes
+        : JSON.stringify(manifest)
+    );
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await script.publishToNpm('/tmp/package');
+    expect(npmCalls()[0]?.[1]).toEqual([
+      'publish',
+      '/tmp/package/npm-package/radkode-neo-2.0.0.tgz',
+      '--access',
+      'public',
+      '--ignore-scripts',
+    ]);
+  });
+
+  it.each([undefined, '', 'sha1-abc', 'sha512-short'])(
+    'requires a sha512 PACKAGE_INTEGRITY before touching anything (%s)',
+    async (value) => {
+      vi.stubEnv('PACKAGE_INTEGRITY', value);
+      await expect(script.publishToNpm('/tmp/package')).rejects.toThrow('PACKAGE_INTEGRITY');
+      expect(readdir).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does nothing when npm already serves this exact tarball', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
+    await script.publishToNpm('/tmp/package');
+    expect(npmCalls()).toHaveLength(0);
+  });
+
+  it('fails when npm already serves a different tarball for this version', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity: otherIntegrity } }));
+    await expect(script.publishToNpm('/tmp/package')).rejects.toThrow('from a different tarball');
+    expect(npmCalls()).toHaveLength(0);
+  });
+
+  it('does not publish when the registry returns an unexpected failure', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(script.publishToNpm('/tmp/package')).rejects.toThrow(
+      'Could not check npm publication: HTTP 503'
+    );
+    expect(npmCalls()).toHaveLength(0);
+  });
+
+  it('does not publish when the registry cannot be reached', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('network unavailable'));
+    await expect(script.publishToNpm('/tmp/package')).rejects.toThrow('network unavailable');
+    expect(npmCalls()).toHaveLength(0);
+  });
+
+  it('needs no GitHub token', async () => {
+    vi.stubEnv('GH_TOKEN', undefined);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await script.publishToNpm('/tmp/package');
+    expect(npmCalls()).toHaveLength(1);
+  });
+});
+
+describe('publish-release github-release mode', () => {
+  it('tags the publishing commit once npm serves this run’s tarball', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await script.createGitHubRelease();
+    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
       'gh',
       [
         'release',
@@ -56,145 +181,70 @@ describe('release publication', () => {
       ],
       { stdio: 'inherit' }
     );
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://registry.npmjs.org/%40radkode%2Fneo/2.0.0');
   });
 
-  it('retries GitHub release creation without republishing a version published by this commit', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ gitHead: commit }));
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
-    await publishRelease();
-    expect(execFileSync).toHaveBeenCalledOnce();
-    expect(vi.mocked(execFileSync).mock.calls[0]?.[0]).toBe('gh');
+  it.each([
+    ['a different tarball', () => Response.json({ dist: { integrity: otherIntegrity } })],
+    ['no integrity', () => Response.json({ version: '2.0.0' })],
+    ['an unpublished version', () => new Response(null, { status: 404 })],
+  ])('refuses to tag when npm serves %s', async (_label, response) => {
+    fetchMock.mockResolvedValueOnce(response());
+    await expect(script.createGitHubRelease()).rejects.toThrow('refusing to tag');
+    expect(execFileSync).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('does nothing when the release already exists', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ gitHead: commit }));
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
     fetchMock.mockResolvedValueOnce(Response.json({ tag_name: 'v2.0.0' }));
-    await publishRelease();
+    await script.createGitHubRelease();
     expect(execFileSync).not.toHaveBeenCalled();
-  });
-
-  it('does not backfill or retag a historical version on a later commit', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ gitHead: 'older-commit' }));
-    await publishRelease();
-    expect(execFileSync).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it('does not backfill versions without publishing-commit metadata', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ version: '2.0.0' }));
-    await publishRelease();
-    expect(execFileSync).not.toHaveBeenCalled();
-  });
-
-  it('does not publish when the registry returns an unexpected failure', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    await expect(publishRelease()).rejects.toThrow('Could not check npm publication: HTTP 503');
-    expect(execFileSync).not.toHaveBeenCalled();
-  });
-
-  it('does not publish when the registry cannot be reached', async () => {
-    fetchMock.mockRejectedValueOnce(new Error('network unavailable'));
-    await expect(publishRelease()).rejects.toThrow('network unavailable');
-    expect(execFileSync).not.toHaveBeenCalled();
-  });
-
-  it('does not create a release when npm publication fails', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
-    vi.mocked(execFileSync).mockImplementationOnce(() => {
-      throw new Error('npm publication failed');
-    });
-    await expect(publishRelease()).rejects.toThrow('npm publication failed');
-    expect(execFileSync).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('reports GitHub authentication failures instead of treating them as a missing release', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ gitHead: commit }));
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
-    await expect(publishRelease()).rejects.toThrow('Could not check GitHub release: HTTP 401');
+    await expect(script.createGitHubRelease()).rejects.toThrow(
+      'Could not check GitHub release: HTTP 401'
+    );
     expect(execFileSync).not.toHaveBeenCalled();
   });
 
-  it('propagates release creation failures for a retry on the same commit', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json({ gitHead: commit }));
+  it('propagates release creation failures for a retry of the failed job', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
     vi.mocked(execFileSync).mockImplementationOnce(() => {
       throw new Error('release creation failed');
     });
-    await expect(publishRelease()).rejects.toThrow('release creation failed');
+    await expect(script.createGitHubRelease()).rejects.toThrow('release creation failed');
   });
 
   it('requires the GitHub context before performing any external action', async () => {
     vi.stubEnv('GH_TOKEN', undefined);
-    await expect(publishRelease()).rejects.toThrow(
+    await expect(script.createGitHubRelease()).rejects.toThrow(
       'GITHUB_REPOSITORY, GITHUB_SHA, and GH_TOKEN are required'
     );
     expect(execFileSync).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+});
 
-  it('fails safely when the actual CLI is run without a GitHub token', async () => {
+describe('publish-release CLI', () => {
+  it.each([[[]], [['publish']], [['npm']]])('rejects %j with usage', async (argv) => {
+    await expect(script.main(argv)).rejects.toThrow('Usage: publish-release.mjs');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fails safely when github-release runs without a GitHub token', async () => {
     const { spawnSync } =
       await vi.importActual<typeof import('node:child_process')>('node:child_process');
-    const script = fileURLToPath(new URL('../scripts/publish-release.mjs', import.meta.url));
-    const result = spawnSync(process.execPath, [script], {
+    const path = fileURLToPath(new URL('../scripts/publish-release.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, [path, 'github-release'], {
       env: { ...process.env, GH_TOKEN: '' },
       encoding: 'utf8',
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('GITHUB_REPOSITORY, GITHUB_SHA, and GH_TOKEN are required.');
     expect(result.stdout).toBe('');
-  });
-
-  it('is wired into the trusted-publishing workflow with a scoped GitHub token', async () => {
-    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-    const workflow = await actualFs.readFile(
-      new URL('../.github/workflows/release.yml', import.meta.url),
-      'utf8'
-    );
-    expect(workflow).toContain("if: steps.changesets.outputs.pullRequestNumber == ''");
-    expect(workflow).toContain('run: node scripts/publish-release.mjs');
-    expect(workflow).toContain('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
-    expect(workflow).toContain('id-token: write');
-  });
-
-  it('opens the release PR with a narrowly scoped App token so its CI runs without approval', async () => {
-    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-    const workflow = await actualFs.readFile(
-      new URL('../.github/workflows/release.yml', import.meta.url),
-      'utf8'
-    );
-    const step = (name: string) => {
-      const start = workflow.indexOf(`- name: ${name}`);
-      expect(start).toBeGreaterThan(-1);
-      const next = workflow.indexOf('\n      - name:', start + 1);
-      return workflow.slice(start, next === -1 ? undefined : next);
-    };
-
-    expect(step('Checkout Repo')).toContain('persist-credentials: false');
-    const mint = step('Mint release App token');
-    expect(mint).toContain('client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}');
-    expect(mint).toContain('private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}');
-    expect(mint).toContain('repositories: ${{ github.event.repository.name }}');
-    expect(mint.match(/permission-[a-z-]+: \w+/g)).toEqual([
-      'permission-contents: write',
-      'permission-pull-requests: write',
-      'permission-workflows: write',
-    ]);
-    expect(step('Create Release Pull Request')).toContain(
-      'GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token }}'
-    );
-    const cleanup = step('Remove the release App token from ~/.netrc');
-    expect(cleanup).toContain('if: always()');
-    expect(cleanup).toContain('run: rm -f ~/.netrc');
-    const order = [
-      'run: pnpm build',
-      '- name: Mint release App token',
-      '- name: Create Release Pull Request',
-      '- name: Remove the release App token from ~/.netrc',
-      '- name: Publish to npm and create tagged GitHub release',
-    ].map((marker) => workflow.indexOf(marker));
-    expect(order).toEqual([...order].sort((a, b) => a - b));
   });
 });

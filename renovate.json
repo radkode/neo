@@ -16,8 +16,7 @@
   "configMigration": true,
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["* 2-6 * * 1"],
-    "automerge": true
+    "schedule": ["* 2-6 * * 1"]
   },
   "vulnerabilityAlerts": {
     "labels": ["dependencies", "security"]
@@ -48,11 +47,10 @@
       ]
     },
     {
-      "description": "Workflow action SHAs in one PR, automerged",
+      "description": "Workflow action SHAs in one PR, merged after code-owner review",
       "matchManagers": ["github-actions"],
       "groupName": "github actions",
-      "groupSlug": "github-actions",
-      "automerge": true
+      "groupSlug": "github-actions"
     },
     {
       "description": "Toolchain pins are changed by hand, not by bot",

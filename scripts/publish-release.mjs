@@ -1,35 +1,97 @@
 import { execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
-export async function publishRelease() {
+const USAGE = 'Usage: publish-release.mjs npm <package-dir> | github-release';
+
+async function readManifest() {
+  return JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+}
+
+/** The registry document for one version, or null when npm does not have it. */
+async function registryVersion(name, version) {
+  const response = await fetch(
+    `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    throw new Error(`Could not check npm publication: HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+function expectedIntegrity() {
+  const integrity = process.env.PACKAGE_INTEGRITY;
+  if (!integrity || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
+    throw new Error('PACKAGE_INTEGRITY must be the sha512 integrity of the packed tarball.');
+  }
+  return integrity;
+}
+
+async function findTarball(dir) {
+  const entries = await readdir(dir, { recursive: true });
+  const tarballs = entries.filter((entry) => entry.endsWith('.tgz'));
+  if (tarballs.length !== 1) {
+    throw new Error(`Expected exactly one .tgz in ${dir}, found ${tarballs.length}.`);
+  }
+  return join(dir, tarballs[0]);
+}
+
+/** Publish the tarball the verify job packed, never a rebuild, and without lifecycle scripts. */
+export async function publishToNpm(packageDir) {
+  if (!packageDir) throw new Error(USAGE);
+  const integrity = expectedIntegrity();
+  const tarball = await findTarball(packageDir);
+
+  const bytes = await readFile(tarball);
+  const actual = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+  if (actual !== integrity) {
+    throw new Error(`Tarball integrity ${actual} does not match the packed ${integrity}.`);
+  }
+
+  const manifest = await readManifest();
+  const packed = JSON.parse(
+    execFileSync('tar', ['-xzOf', tarball, 'package/package.json'], { encoding: 'utf8' })
+  );
+  if (!isDeepStrictEqual(packed, manifest)) {
+    throw new Error('The packed package.json differs from the committed package.json.');
+  }
+
+  const published = await registryVersion(manifest.name, manifest.version);
+  if (published) {
+    if (published.dist?.integrity === integrity) {
+      console.log(`${manifest.name}@${manifest.version} is already published from this tarball.`);
+      return;
+    }
+    throw new Error(
+      `${manifest.name}@${manifest.version} is already published from a different tarball.`
+    );
+  }
+
+  execFileSync('npm', ['publish', tarball, '--access', 'public', '--ignore-scripts'], {
+    stdio: 'inherit',
+  });
+}
+
+/** Tag the publishing commit, but only once npm serves exactly the tarball this run packed. */
+export async function createGitHubRelease() {
   const repository = process.env.GITHUB_REPOSITORY;
   const commit = process.env.GITHUB_SHA;
   const token = process.env.GH_TOKEN;
   if (!repository || !commit || !token) {
     throw new Error('GITHUB_REPOSITORY, GITHUB_SHA, and GH_TOKEN are required.');
   }
+  const integrity = expectedIntegrity();
 
-  const { name, version } = JSON.parse(
-    await readFile(new URL('../package.json', import.meta.url), 'utf8')
-  );
-  const published = await fetch(
-    `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`
-  );
-  if (published.status === 404) {
-    execFileSync('npm', ['publish', '--access', 'public'], { stdio: 'inherit' });
-  } else {
-    if (!published.ok) {
-      throw new Error(`Could not check npm publication: HTTP ${published.status}`);
-    }
-    const metadata = await published.json();
-    if (metadata.gitHead !== commit) {
-      console.log(
-        `Version ${version} was published by another commit; skipping historical release.`
-      );
-      return;
-    }
+  const { name, version } = await readManifest();
+  const published = await registryVersion(name, version);
+  if (published?.dist?.integrity !== integrity) {
+    throw new Error(
+      `npm does not serve ${name}@${version} from this run's tarball; refusing to tag.`
+    );
   }
 
   const tag = `v${version}`;
@@ -69,8 +131,15 @@ export async function publishRelease() {
   );
 }
 
+export async function main(argv) {
+  const [mode, packageDir] = argv;
+  if (mode === 'npm') return publishToNpm(packageDir);
+  if (mode === 'github-release') return createGitHubRelease();
+  throw new Error(USAGE);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  publishRelease().catch((error) => {
+  main(process.argv.slice(2)).catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });

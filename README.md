@@ -292,7 +292,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more details.
 
 ## Releases
 
-Changesets opens a version-bump PR. After it merges, the release workflow publishes to npm using trusted publishing, then creates a `v<version>` tag and GitHub Release at the publishing commit with generated release notes. Rerun the failed workflow on that same commit if GitHub release creation fails after npm publication; the package will not be published again. Existing historical versions are not backfilled.
+Changesets opens a version-bump PR. After it merges and the owner approves the run's `npm` deployment, the release workflow publishes the tarball it verified to npm using trusted publishing, then creates a `v<version>` tag and GitHub Release at the publishing commit with generated release notes. If GitHub release creation fails after npm publication, use **Re-run failed jobs** on that run; the package will not be published again. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing) for how the jobs are isolated.
 
 ## License
 

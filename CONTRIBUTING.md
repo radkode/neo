@@ -118,17 +118,26 @@ pnpm run test:coverage
 
 ## Releasing
 
-Merging a changeset to `main` makes the Release workflow open or update the `chore: release package` PR. Merging that PR publishes to npm through trusted publishing and creates the GitHub release.
+Merging a changeset to `main` makes the Release workflow open or update the `chore: release package` PR. Merging that PR publishes to npm through trusted publishing, after the owner approves the run, and then creates the GitHub release.
 
-The release PR is pushed with a token from the repository's release GitHub App, not `GITHUB_TOKEN`. A PR pushed with `GITHUB_TOKEN` leaves its CI run waiting for manual approval, so the required `test (22.x)` check never reports. With the App token, CI runs on its own. Because the App authors the PR, a maintainer can approve it and merge normally (`neo gh pr merge <number> --strategy squash`) with no ruleset bypass.
+The workflow splits the release across four jobs so that dependency code never shares a runner with a publishing credential:
 
-The App needs:
+- **verify** has a read-only token, no secrets and no OIDC. It reads the release state before anything is installed, then installs, tests, builds and packs the tarball with `npm pack --ignore-scripts`, and uploads it as an artifact. Every dev dependency runs here and nowhere else that holds write access or the npm identity.
+- **release-pr** runs in the `release-pr` environment, which holds the release App key. It installs with `--ignore-scripts` and runs `changesets/action` to push `changeset-release/main` and open the PR. changesets still runs beside the App token here; DD-11190 moves it out.
+- **publish** runs in the `npm` environment, which requires the owner's approval and is the only job with `id-token: write`. It checks out only `package.json` and `scripts/publish-release.mjs`, downloads the tarball by artifact ID with a digest check, and verifies its sha512 and that its `package.json` matches the committed one. It then runs `npm publish <tarball> --ignore-scripts`, so nothing is rebuilt and no lifecycle script runs while the npm identity is reachable.
+- **github-release** has `contents: write` and no OIDC. It tags the commit only after npm serves exactly the tarball this run packed.
 
-- Repository permissions: Contents, Pull requests and Workflows set to read and write. Workflows is needed because the release branch is reset to `main`, which can carry workflow file changes.
-- Installation on this repository only, and no entry in the `main` ruleset's bypass list.
-- Its client ID in the repository variable `RELEASE_APP_CLIENT_ID` and a private key in the repository secret `RELEASE_APP_PRIVATE_KEY`.
+Publish runs only when the committed version is not on npm yet, so the approval prompt appears once per release and never on ordinary pushes. If a later job fails, use **Re-run failed jobs** on that run, not **Re-run all jobs**: a full rerun sees the version on npm and skips publishing and tagging.
 
-If either is missing, the Release workflow fails at "Mint release App token" and nothing is published, so set them up before any change to the release workflow that depends on them merges. The workflow deletes the token from `~/.netrc` right after the release PR step, before `npm publish` runs build and test code.
+The release PR is pushed with a token from the repository's release GitHub App, not `GITHUB_TOKEN`. A PR pushed with `GITHUB_TOKEN` leaves its CI run waiting for manual approval, so the required `test (22.x)` check never reports. With the App token, CI runs on its own, and because the App authors the PR, the owner can approve it as code owner and merge it normally (`neo gh pr merge <number> --strategy squash`) with no ruleset bypass.
+
+Settings this depends on, all set before a release workflow change that needs them merges:
+
+- The App has Contents, Pull requests and Workflows read and write (Workflows because the release branch is reset to `main`, which can carry workflow changes). It is installed on this repository only and has no entry in the `main` ruleset's bypass list.
+- The repository variable `RELEASE_APP_CLIENT_ID` and the `release-pr` environment secret `RELEASE_APP_PRIVATE_KEY`. If either is missing, the Release PR job fails at "Mint release App token" and nothing is published.
+- The `release-pr` and `npm` environments, each limited to the `main` branch. `npm` lists the owner as required reviewer with administrator bypass off.
+- npm's trusted publisher for `@radkode/neo` names this repository, `release.yml` and the `npm` environment. A mismatch fails publishing with E404 and publishes nothing.
+- Repository Actions defaults are read-only and cannot approve pull requests. `.github/CODEOWNERS` makes the ruleset's code-owner review apply to every PR, including Renovate's, which no longer automerge.
 
 ## Questions?
 
