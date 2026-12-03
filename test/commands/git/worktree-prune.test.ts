@@ -9,6 +9,7 @@ function facts(overrides: Partial<WorktreeFacts> = {}): WorktreeFacts {
     isLocked: false,
     isPrunable: false,
     outsideRepo: false,
+    containsWorktree: false,
     isDirty: false,
     operationInProgress: false,
     inUse: false,
@@ -74,6 +75,13 @@ describe('classifyWorktree', () => {
     expect(classifyWorktree(facts({ onDefaultBranch: true, ...override }))).toEqual({
       action: 'keep',
       reason,
+    });
+  });
+
+  it('keeps a merged worktree that holds another worktree inside it', () => {
+    expect(classifyWorktree(facts({ onDefaultBranch: true, containsWorktree: true }))).toEqual({
+      action: 'keep',
+      reason: 'another worktree lives inside it',
     });
   });
 
