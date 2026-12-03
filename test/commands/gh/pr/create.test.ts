@@ -502,20 +502,37 @@ describe('gh pr create command', () => {
       ]);
     });
 
-    it('uses the PR template as the body when one exists', async () => {
-      const { executeGhPrCreate } = await import('@/commands/gh/pr/create/index.js');
-      const template = '## Summary\n\n- [ ] tests\n';
-      await fs.mkdir(path.join(tempDir.path, '.github'), { recursive: true });
-      await fs.writeFile(path.join(tempDir.path, '.github', 'PULL_REQUEST_TEMPLATE.md'), template);
-      setRuntimeContext(buildRuntimeContext({ yes: true }));
+    async function writeTemplate(content: string): Promise<string> {
+      const file = path.join(tempDir.path, '.github', 'PULL_REQUEST_TEMPLATE.md');
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, content);
+      return file;
+    }
 
+    async function createWithTemplateRun(
+      context: Parameters<typeof buildRuntimeContext>[0],
+      options: { useTemplate?: boolean } = {}
+    ): Promise<unknown> {
+      const { executeGhPrCreate } = await import('@/commands/gh/pr/create/index.js');
+      setRuntimeContext(buildRuntimeContext(context));
       mockPrScenario({ branch: 'jacek/templated', lastCommit: 'feat: templated' });
       promptSelectMock.mockResolvedValue('ready');
 
-      const result = await executeGhPrCreate({});
+      const result = await executeGhPrCreate(options);
 
       expect(result.success).toBe(true);
+      expect(confirmMock).not.toHaveBeenCalled();
       expect(editorMock).not.toHaveBeenCalled();
+      return prCreateCall()?.[2];
+    }
+
+    it('posts the PR template under --yes only with --use-template', async () => {
+      const template = '## Summary\n\n- [ ] tests\n';
+      await writeTemplate(template);
+
+      expect(await createWithTemplateRun({ yes: true }, { useTemplate: true })).toEqual({
+        input: template,
+      });
       expect(infoMock).toHaveBeenCalledWith('Found PR template');
       expect(prCreateCall()?.[1]).toEqual([
         'pr',
@@ -527,7 +544,61 @@ describe('gh pr create command', () => {
         '--body-file',
         '-',
       ]);
-      expect(prCreateCall()?.[2]).toEqual({ input: template });
+    });
+
+    it.each([
+      ['--yes', { yes: true }],
+      ['non-interactive (what CI, agents and non-TTY stdin set)', { nonInteractive: true }],
+      ['--json without --yes', { json: true }],
+    ])('does not post the PR template without --use-template under %s', async (_label, context) => {
+      await writeTemplate('## Summary\n');
+
+      expect(await createWithTemplateRun(context)).toEqual({ input: '' });
+      expect(infoMock).toHaveBeenCalledWith(
+        'Not posting the PR template; pass --use-template or --body-file'
+      );
+    });
+
+    it('never posts a symlinked PR template, even with --use-template', async () => {
+      const secret = path.join(tempDir.path, 'secret.txt');
+      await fs.writeFile(secret, 'private key material');
+      await fs.mkdir(path.join(tempDir.path, '.github'));
+      await fs.symlink(secret, path.join(tempDir.path, '.github', 'PULL_REQUEST_TEMPLATE.md'));
+
+      expect(await createWithTemplateRun({ yes: true }, { useTemplate: true })).toEqual({
+        input: '',
+      });
+      expect(warnMock).toHaveBeenCalledWith(
+        'Ignoring PR template .github/PULL_REQUEST_TEMPLATE.md: not a regular file'
+      );
+    });
+
+    it('never posts a PR template that resolves outside the repository', async () => {
+      const outside = await createTempDir('neo-pr-outside-');
+      try {
+        await fs.writeFile(path.join(outside.path, 'PULL_REQUEST_TEMPLATE.md'), 'outside');
+        await fs.symlink(outside.path, path.join(tempDir.path, '.github'), 'dir');
+
+        expect(await createWithTemplateRun({ yes: true }, { useTemplate: true })).toEqual({
+          input: '',
+        });
+        expect(warnMock).toHaveBeenCalledWith(
+          'Ignoring PR template .github/PULL_REQUEST_TEMPLATE.md: it resolves outside the repository'
+        );
+      } finally {
+        await outside.cleanup();
+      }
+    });
+
+    it('never posts an oversized PR template', async () => {
+      await writeTemplate('x'.repeat(64 * 1024 + 1));
+
+      expect(await createWithTemplateRun({ yes: true }, { useTemplate: true })).toEqual({
+        input: '',
+      });
+      expect(warnMock).toHaveBeenCalledWith(
+        'Ignoring PR template .github/PULL_REQUEST_TEMPLATE.md: larger than 65536 bytes'
+      );
     });
 
     it('emits the JSON envelope under --json --yes', async () => {

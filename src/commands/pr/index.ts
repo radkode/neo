@@ -14,6 +14,10 @@ export function createPrAliasCommand(): Command {
     .option('-t, --title <title>', 'PR title')
     .option('-b, --body <body>', 'PR description')
     .option('-F, --body-file <path>', 'read the PR description from a file ("-" reads stdin)')
+    .option(
+      '--use-template',
+      'post the repository PR template as the body under --yes or in non-interactive runs'
+    )
     .option('-B, --base <branch>', 'base branch for the PR')
     .option('-H, --head <branch>', 'branch to open the PR from (default: the current branch)')
     .option('-d, --draft', 'create as draft PR')

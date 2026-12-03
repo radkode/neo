@@ -274,6 +274,7 @@ export const ghPrCreateOptionsSchema = baseOptionsSchema.extend({
   title: z.string().min(1, 'PR title cannot be empty').optional(),
   body: z.string().optional(),
   bodyFile: z.string().min(1, 'Body file path cannot be empty').optional(),
+  useTemplate: z.boolean().optional(),
   head: z
     .string()
     .min(1, 'Head branch cannot be empty')
