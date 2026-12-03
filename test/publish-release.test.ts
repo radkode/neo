@@ -158,4 +158,43 @@ describe('release publication', () => {
     expect(workflow).toContain('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
     expect(workflow).toContain('id-token: write');
   });
+
+  it('opens the release PR with a narrowly scoped App token so its CI runs without approval', async () => {
+    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const workflow = await actualFs.readFile(
+      new URL('../.github/workflows/release.yml', import.meta.url),
+      'utf8'
+    );
+    const step = (name: string) => {
+      const start = workflow.indexOf(`- name: ${name}`);
+      expect(start).toBeGreaterThan(-1);
+      const next = workflow.indexOf('\n      - name:', start + 1);
+      return workflow.slice(start, next === -1 ? undefined : next);
+    };
+
+    expect(step('Checkout Repo')).toContain('persist-credentials: false');
+    const mint = step('Mint release App token');
+    expect(mint).toContain('client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}');
+    expect(mint).toContain('private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}');
+    expect(mint).toContain('repositories: ${{ github.event.repository.name }}');
+    expect(mint.match(/permission-[a-z-]+: \w+/g)).toEqual([
+      'permission-contents: write',
+      'permission-pull-requests: write',
+      'permission-workflows: write',
+    ]);
+    expect(step('Create Release Pull Request')).toContain(
+      'GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token }}'
+    );
+    const cleanup = step('Remove the release App token from ~/.netrc');
+    expect(cleanup).toContain('if: always()');
+    expect(cleanup).toContain('run: rm -f ~/.netrc');
+    const order = [
+      'run: pnpm build',
+      '- name: Mint release App token',
+      '- name: Create Release Pull Request',
+      '- name: Remove the release App token from ~/.netrc',
+      '- name: Publish to npm and create tagged GitHub release',
+    ].map((marker) => workflow.indexOf(marker));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
 });
