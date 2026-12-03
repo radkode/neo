@@ -521,6 +521,7 @@ describe('gh pr create command', () => {
       const result = await executeGhPrCreate(options);
 
       expect(result.success).toBe(true);
+      expect(confirmMock).not.toHaveBeenCalled();
       expect(editorMock).not.toHaveBeenCalled();
       return prCreateCall()?.[2];
     }
@@ -547,8 +548,8 @@ describe('gh pr create command', () => {
 
     it.each([
       ['--yes', { yes: true }],
-      ['non-interactive (CI, agent or non-TTY stdin)', { nonInteractive: true }],
-      ['--json', { json: true, yes: true }],
+      ['non-interactive (what CI, agents and non-TTY stdin set)', { nonInteractive: true }],
+      ['--json without --yes', { json: true }],
     ])('does not post the PR template without --use-template under %s', async (_label, context) => {
       await writeTemplate('## Summary\n');
 

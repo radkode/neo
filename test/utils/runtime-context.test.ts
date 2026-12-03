@@ -157,6 +157,31 @@ describe('runtime-context', () => {
       expect(ctx.isAgent).toBe(false);
     });
 
+    it('outside a test runner, a CI env var implies non-interactive', () => {
+      delete process.env['VITEST'];
+      process.env['CI'] = 'true';
+      Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+
+      const ctx = buildRuntimeContext();
+
+      expect(ctx.isCI).toBe(true);
+      expect(ctx.nonInteractive).toBe(true);
+    });
+
+    it('outside a test runner, non-TTY stdin implies non-interactive', () => {
+      delete process.env['VITEST'];
+      Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: false });
+
+      expect(buildRuntimeContext().nonInteractive).toBe(true);
+    });
+
+    it('outside a test runner, a TTY with no CI or agent vars stays interactive', () => {
+      delete process.env['VITEST'];
+      Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+
+      expect(buildRuntimeContext().nonInteractive).toBe(false);
+    });
+
     it('explicit verbose flag propagates', () => {
       const ctx = buildRuntimeContext({ verbose: true });
       expect(ctx.verbose).toBe(true);
