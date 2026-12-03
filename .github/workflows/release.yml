@@ -10,7 +10,6 @@ concurrency: ${{ github.workflow }}-${{ github.ref }}
 permissions:
   contents: write
   id-token: write
-  pull-requests: write
 
 jobs:
   release:
@@ -19,6 +18,9 @@ jobs:
     steps:
       - name: Checkout Repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # changesets/action must push with the release App token, not a saved GITHUB_TOKEN.
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
@@ -39,6 +41,18 @@ jobs:
       - name: Build project
         run: pnpm build
 
+      # A release PR pushed with GITHUB_TOKEN leaves its CI run waiting for manual approval.
+      - name: Mint release App token
+        id: release-app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
       - name: Create Release Pull Request
         id: changesets
         uses: changesets/action@63a615b9cd06ba9a3e6d13796c7fbcb080a60a0b # v1.8.0
@@ -46,7 +60,12 @@ jobs:
           title: 'chore: release package'
           commit: 'chore: release package'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.release-app-token.outputs.token }}
+
+      - name: Remove the release App token from ~/.netrc
+        # changesets/action writes it there; npm publish runs build and test code next.
+        if: always()
+        run: rm -f ~/.netrc
 
       - name: Publish to npm and create tagged GitHub release
         # Empty changesets do not open a release PR and must not block publishing.

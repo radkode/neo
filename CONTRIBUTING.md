@@ -116,6 +116,20 @@ pnpm run test:watch
 pnpm run test:coverage
 ```
 
+## Releasing
+
+Merging a changeset to `main` makes the Release workflow open or update the `chore: release package` PR. Merging that PR publishes to npm through trusted publishing and creates the GitHub release.
+
+The release PR is pushed with a token from the repository's release GitHub App, not `GITHUB_TOKEN`. A PR pushed with `GITHUB_TOKEN` leaves its CI run waiting for manual approval, so the required `test (22.x)` check never reports. With the App token, CI runs on its own. Because the App authors the PR, a maintainer can approve it and merge normally (`neo gh pr merge <number> --strategy squash`) with no ruleset bypass.
+
+The App needs:
+
+- Repository permissions: Contents, Pull requests and Workflows set to read and write. Workflows is needed because the release branch is reset to `main`, which can carry workflow file changes.
+- Installation on this repository only, and no entry in the `main` ruleset's bypass list.
+- Its client ID in the repository variable `RELEASE_APP_CLIENT_ID` and a private key in the repository secret `RELEASE_APP_PRIVATE_KEY`.
+
+If either is missing, the Release workflow fails at "Mint release App token" and nothing is published, so set them up before any change to the release workflow that depends on them merges. The workflow deletes the token from `~/.netrc` right after the release PR step, before `npm publish` runs build and test code.
+
 ## Questions?
 
 Open an issue for questions or discussions about potential changes.
