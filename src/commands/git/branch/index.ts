@@ -11,6 +11,7 @@ import { GitErrors, isNotGitRepository } from '@/utils/git-errors.js';
 import { getRuntimeContext } from '@/utils/runtime-context.js';
 import { NonInteractiveError } from '@/utils/prompt.js';
 import { runAction } from '@/utils/run-action.js';
+import { deleteBranchAt, findMergeEvidence, type MergeEvidence } from '@/utils/merge-evidence.js';
 
 /**
  * Interface for branch information
@@ -407,14 +408,20 @@ async function deleteBranches(branches: BranchInfo[], forceMode: boolean): Promi
 
       // Check if it's an unmerged branch error
       if (errorMessage.includes('not fully merged')) {
-        // For branches that appear unmerged, check if they've been squash-merged
-        const isSquashMerged = await checkIfSquashMerged(branch.name);
+        const evidence = await findSquashMergeEvidence(branch.name);
 
-        if (isSquashMerged) {
-          // Branch content has been integrated via squash merge, safe to delete
-          await execa('git', ['branch', '-D', branch.name]);
-          results.deleted.push(branch.name);
-          ui.success(`Deleted branch "${branch.name}" (content was squash-merged)`);
+        if (evidence?.merged) {
+          try {
+            await deleteBranchAt(branch.name, evidence.tip);
+            results.deleted.push(branch.name);
+            ui.success(
+              `Deleted branch "${branch.name}" (merged${evidence.prUrl ? ` in ${evidence.prUrl}` : ''})`
+            );
+          } catch (deleteError) {
+            const reason = deleteError instanceof Error ? deleteError.message : String(deleteError);
+            results.failed.push({ name: branch.name, reason });
+            ui.error(`Failed to delete branch "${branch.name}": ${reason}`);
+          }
         } else {
           // Branch has genuinely unmerged changes
           try {
@@ -467,96 +474,15 @@ async function deleteBranches(branches: BranchInfo[], forceMode: boolean): Promi
   return success(undefined);
 }
 
-/**
- * Check if a branch has been squash-merged into main/master
- * This works by comparing the patch content of the branch with recent commits on main
- */
-async function checkIfSquashMerged(branchName: string): Promise<boolean> {
+/** Exact merge evidence for a branch `git branch -d` refused; null when it cannot be read. */
+async function findSquashMergeEvidence(branchName: string): Promise<MergeEvidence | null> {
   try {
-    // Get the default branch name (main or master)
     const defaultBranch = await findDefaultBranch();
-
-    // Get the merge base between the branch and default branch
-    const { stdout: mergeBase } = await execa('git', ['merge-base', branchName, defaultBranch]);
-
-    // Get the patch content of all commits on the branch since merge base
-    const { stdout: branchPatch } = await execa('git', [
-      'diff',
-      `${mergeBase.trim()}..${branchName}`,
-    ]);
-
-    if (!branchPatch.trim()) {
-      // No changes on the branch, it's effectively merged
-      return true;
-    }
-
-    // Check recent commits on main (last 50) to see if any have similar content
-    const { stdout: recentCommits } = await execa('git', [
-      'rev-list',
-      '--max-count=50',
-      defaultBranch,
-    ]);
-
-    const commitShas = recentCommits.trim().split('\n');
-
-    // Check each recent commit to see if it contains the branch content
-    for (const commitSha of commitShas) {
-      try {
-        // Get the patch of this commit
-        const { stdout: commitPatch } = await execa('git', ['show', '--format=', commitSha]);
-
-        // Simple heuristic: if the commit patch contains significant overlap with branch patch
-        // we consider it squash merged. This checks for similar additions/deletions patterns.
-        if (patchesHaveSimilarContent(branchPatch, commitPatch)) {
-          return true;
-        }
-      } catch {
-        // Skip commits that can't be analyzed
-        continue;
-      }
-    }
-
-    return false;
+    return await findMergeEvidence(branchName, defaultBranch, defaultBranch);
   } catch (error) {
-    logger.debug(`Failed to check squash merge status for ${branchName}: ${error}`);
-    // If we can't determine, err on the side of caution
-    return false;
+    logger.debug(`Failed to read merge evidence for ${branchName}: ${error}`);
+    return null;
   }
-}
-
-/**
- * Simple heuristic to check if two patches have similar content
- * This is not perfect but works well for most squash merge scenarios
- */
-function patchesHaveSimilarContent(patch1: string, patch2: string): boolean {
-  if (!patch1.trim() || !patch2.trim()) {
-    return false;
-  }
-
-  // Extract added and removed lines (excluding context)
-  const getSignificantLines = (patch: string) => {
-    return patch
-      .split('\n')
-      .filter((line) => line.startsWith('+') || line.startsWith('-'))
-      .filter((line) => !line.startsWith('+++') && !line.startsWith('---')) // Exclude file headers
-      .map((line) => line.substring(1).trim()) // Remove +/- and trim
-      .filter((line) => line.length > 0) // Remove empty lines
-      .filter((line) => !line.match(/^\s*(\{|\}|\(|\)|;|,)\s*$/)); // Remove simple structural lines
-  };
-
-  const lines1 = getSignificantLines(patch1);
-  const lines2 = getSignificantLines(patch2);
-
-  if (lines1.length === 0 || lines2.length === 0) {
-    return false;
-  }
-
-  // Calculate similarity ratio
-  const commonLines = lines1.filter((line) => lines2.includes(line));
-  const similarity = commonLines.length / Math.max(lines1.length, lines2.length);
-
-  // If more than 70% of the content is similar, consider it squash merged
-  return similarity > 0.7;
 }
 
 /**

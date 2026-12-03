@@ -43,6 +43,11 @@ vi.mock('@/storage/db.js', () => ({
   },
 }));
 
+vi.mock('@/utils/merge-evidence.js', () => ({
+  findMergeEvidence: vi.fn(),
+  deleteBranchAt: vi.fn(),
+}));
+
 vi.mock('@/utils/agent.js', () => ({
   isAgentInitialized: vi.fn(),
   getAgentDbPath: vi.fn(),
@@ -50,10 +55,14 @@ vi.mock('@/utils/agent.js', () => ({
 
 import { executeWorkFinish } from '@/commands/work/finish/index.js';
 import { isAgentInitialized, getAgentDbPath } from '@/utils/agent.js';
+import { deleteBranchAt, findMergeEvidence } from '@/utils/merge-evidence.js';
 
 const execaMock = vi.mocked(execa);
 const isAgentInitializedMock = vi.mocked(isAgentInitialized);
 const getAgentDbPathMock = vi.mocked(getAgentDbPath);
+const findMergeEvidenceMock = vi.mocked(findMergeEvidence);
+const deleteBranchAtMock = vi.mocked(deleteBranchAt);
+const TIP = 'b'.repeat(40);
 
 const mainAndFeatureWorktrees = [
   'worktree /repo',
@@ -73,12 +82,11 @@ const mainAndFeatureWorktrees = [
  *   3. branch --show-current                        → current branch
  *   4. show-ref refs/heads/<branch>                 → exists
  *   5. status --porcelain                           → "" (clean) — only when on the branch
- *   6. gh --version                                 → installed
- *   7. gh pr list ...                               → [{state: 'MERGED', url: '...'}]
- *   8. worktree list --porcelain                    → base and feature worktrees
- *   9. pull --ff-only origin <base>                 → success in the base worktree
- *  10. worktree remove <path>                       → success from the base worktree
- *  11. branch -D <branch>                           → success from the base worktree
+ *   6. findMergeEvidence (mocked)                   → { merged: true, tip }
+ *   7. worktree list --porcelain                    → base and feature worktrees
+ *   8. pull --ff-only origin <base>                 → success in the base worktree
+ *   9. worktree remove <path>                       → success from the base worktree
+ *  10. deleteBranchAt (mocked)                      → deletes only at the verified tip
  */
 
 describe('executeWorkFinish', () => {
@@ -97,14 +105,14 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref → exists
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status --porcelain → clean
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'MERGED', url: 'https://github.com/x/y/pull/1' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({
+      merged: true,
+      tip: TIP,
+      prUrl: 'https://github.com/x/y/pull/1',
+    });
     execaMock.mockResolvedValueOnce({ stdout: mainAndFeatureWorktrees } as never); // worktree list
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // pull
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // worktree remove
-    execaMock.mockResolvedValueOnce({ stdout: '' } as never); // branch -D
 
     const result = await executeWorkFinish(undefined, {});
 
@@ -121,11 +129,9 @@ describe('executeWorkFinish', () => {
       { cwd: '/repo' }
     );
 
-    const deleteCall = execaMock.mock.calls.find(
-      ([_cmd, args]) => Array.isArray(args) && args[0] === 'branch' && args[1] === '-D'
-    );
-    expect(deleteCall?.[1]).toEqual(['branch', '-D', 'jacek/fix-foo']);
-    expect(execaMock).toHaveBeenCalledWith('git', ['branch', '-D', 'jacek/fix-foo'], {
+    expect(findMergeEvidenceMock).toHaveBeenCalledWith('jacek/fix-foo', 'main', 'origin/main');
+    expect(deleteBranchAtMock).toHaveBeenCalledWith('jacek/fix-foo', TIP, '/repo');
+    expect(execaMock).not.toHaveBeenCalledWith('git', ['branch', '-D', 'jacek/fix-foo'], {
       cwd: '/repo',
     });
   });
@@ -155,10 +161,12 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref → exists
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status → clean
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'OPEN', url: 'https://github.com/x/y/pull/1' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({
+      merged: false,
+      tip: TIP,
+      prUrl: 'https://github.com/x/y/pull/1',
+      reason: 'its PR is open',
+    });
 
     await expect(executeWorkFinish(undefined, {})).rejects.toThrow(/not merged/);
   });
@@ -169,8 +177,7 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref → exists
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status → clean
-    execaMock.mockRejectedValueOnce(new Error('not installed')); // gh --version → no gh
-    execaMock.mockRejectedValueOnce(new Error('not ancestor')); // merge-base --is-ancestor
+    findMergeEvidenceMock.mockResolvedValueOnce({ merged: null, tip: TIP });
 
     await expect(executeWorkFinish(undefined, {})).rejects.toThrow(/Could not confirm/);
   });
@@ -191,13 +198,13 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'MERGED', url: 'https://github.com/x/y/pull/1' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({
+      merged: true,
+      tip: TIP,
+      prUrl: 'https://github.com/x/y/pull/1',
+    });
     execaMock.mockResolvedValueOnce({ stdout: mainAndFeatureWorktrees } as never); // worktree list
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // worktree remove
-    execaMock.mockResolvedValueOnce({ stdout: '' } as never); // branch -D
 
     const result = await executeWorkFinish(undefined, { pull: false });
 
@@ -213,15 +220,11 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'refs/remotes/origin/main' } as never); // symbolic-ref
     execaMock.mockResolvedValueOnce({ stdout: 'main' } as never); // current branch (NOT the feature branch)
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref → exists
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'MERGED', url: '' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({ merged: true, tip: TIP });
     execaMock.mockResolvedValueOnce({ stdout: mainAndFeatureWorktrees } as never); // worktree list
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // target status
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // pull
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // worktree remove
-    execaMock.mockResolvedValueOnce({ stdout: '' } as never); // branch -D
 
     const result = await executeWorkFinish('jacek/fix-foo', {});
 
@@ -237,14 +240,14 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'MERGED', url: 'https://github.com/x/y/pull/1' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({
+      merged: true,
+      tip: TIP,
+      prUrl: 'https://github.com/x/y/pull/1',
+    });
     execaMock.mockResolvedValueOnce({ stdout: mainAndFeatureWorktrees } as never); // worktree list
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // pull
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // worktree remove
-    execaMock.mockResolvedValueOnce({ stdout: '' } as never); // branch -D
 
     isAgentInitializedMock.mockResolvedValue(true);
     getAgentDbPathMock.mockResolvedValue('/repo/.neo/agent/contexts.json');
@@ -281,14 +284,14 @@ describe('executeWorkFinish', () => {
     execaMock.mockResolvedValueOnce({ stdout: 'jacek/fix-foo' } as never); // current branch
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // show-ref
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // status
-    execaMock.mockResolvedValueOnce({ stdout: 'gh 2.42.0' } as never); // gh --version
-    execaMock.mockResolvedValueOnce({
-      stdout: JSON.stringify([{ state: 'MERGED', url: 'https://github.com/x/y/pull/1' }]),
-    } as never); // gh pr list
+    findMergeEvidenceMock.mockResolvedValueOnce({
+      merged: true,
+      tip: TIP,
+      prUrl: 'https://github.com/x/y/pull/1',
+    });
     execaMock.mockResolvedValueOnce({ stdout: mainAndFeatureWorktrees } as never); // worktree list
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // pull
     execaMock.mockResolvedValueOnce({ stdout: '' } as never); // worktree remove
-    execaMock.mockResolvedValueOnce({ stdout: '' } as never); // branch -D
 
     isAgentInitializedMock.mockResolvedValue(true);
     getAgentDbPathMock.mockRejectedValue(new Error('Unsafe context file'));
@@ -300,9 +303,7 @@ describe('executeWorkFinish', () => {
       worktreeRemoved: true,
       contextUpdated: false,
     });
-    expect(execaMock).toHaveBeenCalledWith('git', ['branch', '-D', 'jacek/fix-foo'], {
-      cwd: '/repo',
-    });
+    expect(deleteBranchAtMock).toHaveBeenCalledWith('jacek/fix-foo', TIP, '/repo');
     expect(dbListContexts).not.toHaveBeenCalled();
   });
 });

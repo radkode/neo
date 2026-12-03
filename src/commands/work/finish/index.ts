@@ -12,6 +12,7 @@ import {
 } from '@/utils/git-errors.js';
 import { isAgentInitialized, getAgentDbPath } from '@/utils/agent.js';
 import { ContextDB } from '@/storage/db.js';
+import { deleteBranchAt, findMergeEvidence } from '@/utils/merge-evidence.js';
 
 interface WorkFinishOptions {
   base?: string;
@@ -66,52 +67,6 @@ async function hasUncommittedChanges(cwd?: string): Promise<boolean> {
 async function branchExistsLocally(branch: string): Promise<boolean> {
   try {
     await execa('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function ghInstalled(): Promise<boolean> {
-  try {
-    await execa('gh', ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Ask GitHub whether the PR associated with this branch has been merged.
- *
- * Returns `{ merged, url }` when gh can see a PR. Returns `null` if gh isn't
- * available or there's no PR for the branch. Squash-merges live here — GH is
- * the only reliable source of truth for "this got into main via squash".
- */
-async function queryPrMerged(branch: string): Promise<{ merged: boolean; url: string } | null> {
-  if (!(await ghInstalled())) return null;
-  try {
-    const { stdout } = await execa(
-      'gh',
-      ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'state,url', '--limit', '1'],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    const parsed = JSON.parse(stdout) as Array<{ state?: string; url?: string }>;
-    const first = parsed[0];
-    if (!first) return null;
-    return {
-      merged: first.state === 'MERGED',
-      url: first.url ?? '',
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function isBranchAncestorOfBase(branch: string, base: string): Promise<boolean> {
-  try {
-    // `git merge-base --is-ancestor` exits 0 if ancestor, 1 if not.
-    await execa('git', ['merge-base', '--is-ancestor', branch, `origin/${base}`]);
     return true;
   } catch {
     return false;
@@ -186,25 +141,17 @@ export async function executeWorkFinish(
     );
   }
 
-  // Determine merge status. Prefer the GitHub PR — it's the only source that
-  // correctly reflects squash-merges. Fall back to the ancestor check so the
-  // command works in repos without a PR (or gh).
-  const prInfo = await queryPrMerged(branch);
-  let mergedOnRemote: boolean | null;
-  if (prInfo) {
-    mergedOnRemote = prInfo.merged;
-  } else {
-    mergedOnRemote = (await isBranchAncestorOfBase(branch, base)) ? true : null;
-  }
+  const evidence = await findMergeEvidence(branch, base, `origin/${base}`);
+  const mergedOnRemote = evidence.merged;
 
   if (mergedOnRemote === false && !options.force) {
     throw new Error(
-      `PR for ${branch} is not merged${prInfo?.url ? ` (${prInfo.url})` : ''}. Pass --force to finish anyway.`
+      `${branch} is not merged: ${evidence.reason}${evidence.prUrl ? ` (${evidence.prUrl})` : ''}. Pass --force to finish anyway.`
     );
   }
   if (mergedOnRemote === null && !options.force) {
     throw new Error(
-      `Could not confirm ${branch} is merged (no PR found and not an ancestor of origin/${base}). Pass --force to finish anyway.`
+      `Could not confirm ${branch} is merged (${evidence.reason ?? `no PR found and not an ancestor of origin/${base}`})${evidence.prUrl ? ` (${evidence.prUrl})` : ''}. Pass --force to finish anyway.`
     );
   }
 
@@ -300,14 +247,16 @@ export async function executeWorkFinish(
     }
   }
 
-  // Delete branch. `-D` covers squash-merged branches that `git branch -d`
-  // would refuse because the ref tree doesn't match base.
   let branchDeleted = false;
   if (!keptWorktree) {
     const delSpinner = ui.spinner(`Deleting local branch ${branch}`);
     delSpinner.start();
     try {
-      await execa('git', ['branch', '-D', branch], { cwd: controlWorktree.path });
+      if (options.force) {
+        await execa('git', ['branch', '-D', branch], { cwd: controlWorktree.path });
+      } else {
+        await deleteBranchAt(branch, evidence.tip, controlWorktree.path);
+      }
       delSpinner.succeed(`Deleted ${branch}`);
       branchDeleted = true;
     } catch (error) {
@@ -327,7 +276,7 @@ export async function executeWorkFinish(
     pulled,
     contextUpdated,
   };
-  if (prInfo?.url) result.prUrl = prInfo.url;
+  if (evidence.prUrl) result.prUrl = evidence.prUrl;
   if (worktreePath !== undefined) result.worktreePath = worktreePath;
   return result;
 }
