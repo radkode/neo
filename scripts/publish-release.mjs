@@ -31,6 +31,28 @@ function expectedIntegrity() {
   return integrity;
 }
 
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** npm reads the manifest from whatever path a tarball holds, so allow exactly one package/ tree. */
+function assertSinglePackageTree(tarball) {
+  const entries = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean);
+  const seen = new Set();
+  for (const entry of entries) {
+    const path = entry.replace(/\/$/, '');
+    const segments = path.split('/');
+    if (
+      segments[0] !== 'package' ||
+      segments.some((segment) => segment === '' || segment === '.' || segment === '..') ||
+      seen.has(path)
+    ) {
+      throw new Error(`Refusing tarball entry ${JSON.stringify(entry)}.`);
+    }
+    seen.add(path);
+  }
+}
+
 async function findTarball(dir) {
   const entries = await readdir(dir, { recursive: true });
   const tarballs = entries.filter((entry) => entry.endsWith('.tgz'));
@@ -52,6 +74,7 @@ export async function publishToNpm(packageDir) {
     throw new Error(`Tarball integrity ${actual} does not match the packed ${integrity}.`);
   }
 
+  assertSinglePackageTree(tarball);
   const manifest = await readManifest();
   const packed = JSON.parse(
     execFileSync('tar', ['-xzOf', tarball, 'package/package.json'], { encoding: 'utf8' })
@@ -87,7 +110,12 @@ export async function createGitHubRelease() {
   const integrity = expectedIntegrity();
 
   const { name, version } = await readManifest();
-  const published = await registryVersion(name, version);
+  // A version npm just accepted can take a moment to appear on the registry.
+  let published = await registryVersion(name, version);
+  for (let attempt = 1; !published && attempt < 6; attempt++) {
+    await sleep(attempt * 5000);
+    published = await registryVersion(name, version);
+  }
   if (published?.dist?.integrity !== integrity) {
     throw new Error(
       `npm does not serve ${name}@${version} from this run's tarball; refusing to tag.`

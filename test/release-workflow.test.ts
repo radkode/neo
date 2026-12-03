@@ -16,12 +16,57 @@ function jobs(workflow: string): Record<string, string> {
 }
 
 const job = jobs(release);
+
+/** The job's own `permissions:` entries, as `key: value` lines. */
+const permissions = (block: string) =>
+  block
+    .match(/^ {4}permissions:\n((?: {6}[^\n]+\n)+)/m)?.[1]
+    ?.split('\n')
+    .filter(Boolean)
+    .map((line) => line.trim());
+
+/** Every `uses:` action (without its pinned SHA) and `run:` command in a job, in order. */
+const steps = (block: string) =>
+  [...block.matchAll(/^ {6}(?:- )? {0,2}(uses|run): ([^\n]+)/gm)].map(([, kind, value]) =>
+    kind === 'uses' ? `uses ${value!.split('@')[0]}` : `run ${value}`
+  );
 const count = (text: string, needle: string) => text.split(needle).length - 1;
 
 describe('release workflow isolation', () => {
   it('has exactly the four jobs and grants nothing at workflow level', () => {
     expect(Object.keys(job)).toEqual(['verify', 'release-pr', 'publish', 'github-release']);
     expect(release).toMatch(/^permissions: \{\}$/m);
+  });
+
+  it('grants each job exactly the token scopes it needs', () => {
+    expect(permissions(job['verify']!)).toEqual(['contents: read']);
+    expect(permissions(job['release-pr']!)).toEqual(['contents: read']);
+    expect(permissions(job['publish']!)).toEqual(['contents: read', 'id-token: write']);
+    expect(permissions(job['github-release']!)).toEqual(['contents: write']);
+    expect(count(release, 'id-token')).toBe(1);
+  });
+
+  it('runs only checkout, setup-node, the artifact download and the publish script where credentials are', () => {
+    expect(steps(job['publish']!)).toEqual([
+      'uses actions/checkout',
+      'uses actions/setup-node',
+      'uses actions/download-artifact',
+      'run node scripts/publish-release.mjs npm "$RUNNER_TEMP/package"',
+    ]);
+    expect(steps(job['github-release']!)).toEqual([
+      'uses actions/checkout',
+      'uses actions/setup-node',
+      'run node scripts/publish-release.mjs github-release',
+    ]);
+  });
+
+  it('feeds the publish gates from the release-state outputs computed before install', () => {
+    const verify = job['verify']!;
+    expect(verify).toContain('has-releases: ${{ steps.state.outputs.has-releases }}');
+    expect(verify).toContain('unpublished: ${{ steps.state.outputs.unpublished }}');
+    expect(verify).toContain(
+      'id: state\n        run: node scripts/release-state.mjs >> "$GITHUB_OUTPUT"'
+    );
   });
 
   it('runs every dependency in verify, which holds no write access, secret or OIDC', () => {

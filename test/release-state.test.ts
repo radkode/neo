@@ -4,7 +4,11 @@ import { readFile, readdir } from 'node:fs/promises';
 vi.mock('node:fs/promises', () => ({ readFile: vi.fn(), readdir: vi.fn() }));
 
 const fetchMock = vi.fn<typeof fetch>();
-let state: { hasReleases: () => Promise<boolean>; isUnpublished: () => Promise<boolean> };
+let state: {
+  hasReleases: () => Promise<boolean>;
+  isUnpublished: () => Promise<boolean>;
+  releaseOutputs: () => Promise<string>;
+};
 
 beforeAll(async () => {
   state = await import(new URL('../scripts/release-state.mjs', import.meta.url).href);
@@ -42,11 +46,23 @@ describe('release state', () => {
     [{ 'README.md': "---\n'@radkode/neo': patch\n---\n" }],
     [{ 'empty.md': '---\n---\n' }],
     [{ 'crlf.md': '---\r\n---\r\n' }],
+    [{ 'comment.md': '---\n# nothing to release\n\n---\n' }],
     [{ 'config.json': '{}' }],
     [{}],
   ])('reports no release for README, empty changesets or non-markdown (%j)', async (files) => {
     changesets(files);
     expect(await state.hasReleases()).toBe(false);
+  });
+
+  it('reads a changeset whose frontmatter starts after leading whitespace', async () => {
+    changesets({ 'indented.md': "\n  ---\n'@radkode/neo': minor\n  ---\n" });
+    expect(await state.hasReleases()).toBe(true);
+  });
+
+  it('prints the step outputs under the names release.yml reads', async () => {
+    changesets({ 'fix.md': "---\n'@radkode/neo': patch\n---\n" });
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    expect(await state.releaseOutputs()).toBe('has-releases=true\nunpublished=true\n');
   });
 
   it('treats a 404 from npm as unpublished and a 200 as published', async () => {

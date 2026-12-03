@@ -14,6 +14,14 @@ const tarballBytes = Buffer.from('packed tarball bytes');
 const integrity = `sha512-${createHash('sha512').update(tarballBytes).digest('base64')}`;
 const otherIntegrity = `sha512-${createHash('sha512').update('something else').digest('base64')}`;
 const tarball = '/tmp/package/radkode-neo-2.0.0.tgz';
+const listing = 'package/\npackage/package.json\npackage/dist/cli.js\n';
+
+function tarMock(entries = listing, packed: object = manifest) {
+  vi.mocked(execFileSync).mockImplementation(((command: string, args: string[]) => {
+    if (command !== 'tar') return '';
+    return args[0] === '-tzf' ? entries : JSON.stringify(packed);
+  }) as never);
+}
 
 type Script = {
   publishToNpm: (dir?: string) => Promise<void>;
@@ -34,12 +42,13 @@ beforeEach(() => {
   vi.stubEnv('PACKAGE_INTEGRITY', integrity);
   vi.stubGlobal('fetch', fetchMock);
   vi.spyOn(console, 'log').mockImplementation(() => {});
-  vi.mocked(readFile).mockImplementation(async (path) =>
-    path === tarball ? tarballBytes : JSON.stringify(manifest)
-  );
+  vi.mocked(readFile).mockImplementation(async (path) => {
+    if (path === tarball) return tarballBytes;
+    if (String(path).endsWith('/package.json')) return JSON.stringify(manifest);
+    throw new Error(`unexpected read of ${String(path)}`);
+  });
   vi.mocked(readdir).mockResolvedValue(['radkode-neo-2.0.0.tgz'] as never);
-  vi.mocked(execFileSync).mockImplementation(((command: string) =>
-    command === 'tar' ? JSON.stringify(manifest) : '') as never);
+  tarMock();
 });
 
 afterEach(() => {
@@ -54,14 +63,18 @@ describe('publish-release npm mode', () => {
   it('publishes the verified tarball itself, with lifecycle scripts off', async () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
     await script.publishToNpm('/tmp/package');
+    expect(readdir).toHaveBeenCalledWith('/tmp/package', { recursive: true });
+    expect(execFileSync).toHaveBeenNthCalledWith(1, 'tar', ['-tzf', tarball], {
+      encoding: 'utf8',
+    });
     expect(execFileSync).toHaveBeenNthCalledWith(
-      1,
+      2,
       'tar',
       ['-xzOf', tarball, 'package/package.json'],
       { encoding: 'utf8' }
     );
     expect(execFileSync).toHaveBeenNthCalledWith(
-      2,
+      3,
       'npm',
       ['publish', tarball, '--access', 'public', '--ignore-scripts'],
       { stdio: 'inherit' }
@@ -77,15 +90,26 @@ describe('publish-release npm mode', () => {
   });
 
   it('refuses a tarball whose package.json differs from the committed one', async () => {
-    vi.mocked(execFileSync).mockImplementation(((command: string) =>
-      command === 'tar'
-        ? JSON.stringify({ ...manifest, scripts: { ...manifest.scripts, prepublishOnly: 'x' } })
-        : '') as never);
+    tarMock(listing, { ...manifest, scripts: { ...manifest.scripts, prepublishOnly: 'x' } });
     await expect(script.publishToNpm('/tmp/package')).rejects.toThrow(
       'differs from the committed package.json'
     );
     expect(npmCalls()).toHaveLength(0);
   });
+
+  it.each([
+    ['a second manifest outside package/', `${listing}zz/package.json\n`],
+    ['a parent-directory segment', `${listing}package/../package.json\n`],
+    ['a repeated path', `${listing}package/package.json\n`],
+    ['an empty segment', `${listing}package//x.js\n`],
+  ])(
+    'refuses a tarball with %s, since npm would read that manifest instead',
+    async (_l, entries) => {
+      tarMock(entries);
+      await expect(script.publishToNpm('/tmp/package')).rejects.toThrow('Refusing tarball entry');
+      expect(npmCalls()).toHaveLength(0);
+    }
+  );
 
   it.each([[[]], [['a.tgz', 'nested/b.tgz']]])(
     'refuses unless exactly one tarball was downloaded (%j)',
@@ -186,12 +210,43 @@ describe('publish-release github-release mode', () => {
   it.each([
     ['a different tarball', () => Response.json({ dist: { integrity: otherIntegrity } })],
     ['no integrity', () => Response.json({ version: '2.0.0' })],
-    ['an unpublished version', () => new Response(null, { status: 404 })],
   ])('refuses to tag when npm serves %s', async (_label, response) => {
     fetchMock.mockResolvedValueOnce(response());
     await expect(script.createGitHubRelease()).rejects.toThrow('refusing to tag');
     expect(execFileSync).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('waits for a just-published version to appear before tagging', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      fetchMock.mockResolvedValueOnce(Response.json({ dist: { integrity } }));
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      const tagged = script.createGitHubRelease();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await tagged;
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(vi.mocked(execFileSync).mock.calls[0]?.[0]).toBe('gh');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses to tag a version npm still does not serve after retrying', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation(async () => new Response(null, { status: 404 }));
+      const tagged = expect(script.createGitHubRelease()).rejects.toThrow('refusing to tag');
+      await vi.advanceTimersByTimeAsync(75_000);
+      await tagged;
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(execFileSync).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      fetchMock.mockReset();
+    }
   });
 
   it('does nothing when the release already exists', async () => {

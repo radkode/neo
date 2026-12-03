@@ -67,7 +67,8 @@ jobs:
           name: npm-package
           path: ${{ runner.temp }}/package/*.tgz
           if-no-files-found: error
-          retention-days: 7
+          # Outlives the 30 days a deployment can wait for approval.
+          retention-days: 31
 
   release-pr:
     name: Release PR

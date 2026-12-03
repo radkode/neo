@@ -10,8 +10,13 @@ export async function hasReleases() {
   for (const file of await readdir(dir)) {
     if (!file.endsWith('.md') || file === 'README.md') continue;
     const content = await readFile(new URL(file, dir), 'utf8');
-    const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n?---/);
-    if (frontmatter && frontmatter[1].trim() !== '') return true;
+    // The frontmatter pattern @changesets/parse uses; blank and comment lines name no package.
+    const frontmatter = content.match(/\s*---([^]*?)\n\s*---(\s*(?:\n|$))/);
+    const names = frontmatter?.[1]
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !line.startsWith('#'));
+    if (names?.length) return true;
   }
   return false;
 }
@@ -27,12 +32,15 @@ export async function isUnpublished() {
   throw new Error(`Could not check npm publication: HTTP ${response.status}`);
 }
 
+/** The verify job's step outputs, in $GITHUB_OUTPUT format. */
+export async function releaseOutputs() {
+  const [releases, unpublished] = await Promise.all([hasReleases(), isUnpublished()]);
+  return `has-releases=${releases}\nunpublished=${unpublished}\n`;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  Promise.all([hasReleases(), isUnpublished()])
-    .then(([releases, unpublished]) => {
-      console.log(`has-releases=${releases}`);
-      console.log(`unpublished=${unpublished}`);
-    })
+  releaseOutputs()
+    .then((outputs) => process.stdout.write(outputs))
     .catch((error) => {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;
