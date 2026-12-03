@@ -323,7 +323,9 @@ function renderPlan(plan: PrunePlanEntry[], staleMetadata: number): void {
 /**
  * Execute the worktree prune command
  */
-export async function executeWorktreePrune(options: PruneOptions): Promise<Result<void>> {
+export async function executeWorktreePrune(
+  options: PruneOptions
+): Promise<Result<{ failed: number }>> {
   const rtCtx = getRuntimeContext();
 
   try {
@@ -382,6 +384,13 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
         const head = await git(['rev-parse', 'HEAD'], entry.path).catch(() => null);
         if (head !== entry.head) {
           failed.push({ path: entry.path, error: 'HEAD moved since it was checked' });
+          continue;
+        }
+        const root = await canonicalPath(entry.path);
+        const current = parseWorktreeList(await git(['worktree', 'list', '--porcelain']));
+        const currentRoots = await Promise.all(current.map((wt) => canonicalPath(wt.path)));
+        if (currentRoots.some((other) => other !== root && isInside(other, root))) {
+          failed.push({ path: entry.path, error: 'another worktree now lives inside it' });
           continue;
         }
         const result = await execa('git', ['worktree', 'remove', entry.path], { reject: false });
@@ -449,9 +458,7 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
       staleMetadata,
     });
 
-    // The payload above already lists each failure; only the exit code is left to set.
-    if (failed.length > 0) process.exitCode = 1;
-    return success(undefined);
+    return success({ failed: failed.length });
   } catch (error) {
     if (isNotGitRepository(error)) {
       return failure(GitErrors.notARepository('worktree prune'));
@@ -478,6 +485,8 @@ export function createWorktreePruneCommand(): Command {
         if (isFailure(result)) {
           throw result.error;
         }
+        // The payload already lists each failure; only the exit code is left to set.
+        if (result.data.failed > 0) process.exitCode = 1;
       })
     );
 

@@ -210,7 +210,7 @@ describe('neo git worktree prune (real repository)', () => {
       expect(result.failed.map((entry) => entry.path.split('/').pop())).toEqual(['merged']);
       expect(result.removed.map((entry) => entry.branch)).toEqual(['rebased']);
     } finally {
-      await chmod(wt('merged'), 0o755);
+      await chmod(wt('merged'), 0o755).catch(() => undefined);
     }
   }, 60_000);
 });
