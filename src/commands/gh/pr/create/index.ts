@@ -1,7 +1,7 @@
 import { Command } from '@commander-js/extra-typings';
 import { execa } from 'execa';
 import { confirm, input, editor } from '@inquirer/prompts';
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { logger } from '@/utils/logger.js';
 import { promptSelect } from '@/utils/prompt.js';
@@ -141,25 +141,63 @@ async function getLastCommitMessage(): Promise<string> {
   }
 }
 
+const PR_TEMPLATE_PATHS = [
+  '.github/PULL_REQUEST_TEMPLATE.md',
+  '.github/pull_request_template.md',
+  'PULL_REQUEST_TEMPLATE.md',
+  'pull_request_template.md',
+  'docs/PULL_REQUEST_TEMPLATE.md',
+];
+const MAX_PR_TEMPLATE_BYTES = 64 * 1024;
+
 /**
- * Look for PR template files
+ * Find the repository's PR template, skipping symlinks, files outside the checkout and oversized files.
  */
 async function findPrTemplate(): Promise<string | null> {
-  const templatePaths = [
-    '.github/PULL_REQUEST_TEMPLATE.md',
-    '.github/pull_request_template.md',
-    'PULL_REQUEST_TEMPLATE.md',
-    'pull_request_template.md',
-    'docs/PULL_REQUEST_TEMPLATE.md',
-  ];
+  const root = process.cwd();
+  const realRoot = await fs.realpath(root);
 
-  for (const templatePath of templatePaths) {
+  for (const templatePath of PR_TEMPLATE_PATHS) {
+    const fullPath = path.join(root, templatePath);
+    let entry;
     try {
-      const fullPath = path.join(process.cwd(), templatePath);
-      const content = await fs.readFile(fullPath, 'utf8');
-      return content;
+      entry = await fs.lstat(fullPath);
     } catch {
-      // Template doesn't exist, continue
+      continue;
+    }
+
+    if (!entry.isFile()) {
+      ui.warn(`Ignoring PR template ${templatePath}: not a regular file`);
+      continue;
+    }
+    const relative = path.relative(realRoot, await fs.realpath(fullPath));
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      ui.warn(`Ignoring PR template ${templatePath}: it resolves outside the repository`);
+      continue;
+    }
+    if (entry.size > MAX_PR_TEMPLATE_BYTES) {
+      ui.warn(`Ignoring PR template ${templatePath}: larger than ${MAX_PR_TEMPLATE_BYTES} bytes`);
+      continue;
+    }
+
+    let handle;
+    try {
+      handle = await fs.open(fullPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const opened = await handle.stat();
+      if (
+        !opened.isFile() ||
+        opened.dev !== entry.dev ||
+        opened.ino !== entry.ino ||
+        opened.size > MAX_PR_TEMPLATE_BYTES
+      ) {
+        ui.warn(`Ignoring PR template ${templatePath}: it changed while being read`);
+        continue;
+      }
+      return await handle.readFile('utf8');
+    } catch {
+      continue;
+    } finally {
+      await handle?.close();
     }
   }
 
@@ -358,8 +396,11 @@ export async function executeGhPrCreate(options: GhPrCreateOptions): Promise<Res
       }
 
       if (rtCtxForInputs.yes || rtCtxForInputs.nonInteractive) {
-        // Agent default: use the template if present, otherwise no body.
-        body = template ?? '';
+        // Nobody reviews the body here, so repository content is posted only on explicit request.
+        body = template !== null && options.useTemplate ? template : '';
+        if (template !== null && !options.useTemplate) {
+          ui.info('Not posting the PR template; pass --use-template or --body-file');
+        }
       } else {
         const wantBody = await confirm({
           message: 'Add a description?',
@@ -485,6 +526,10 @@ export function createPrCreateCommand(): Command {
     .option('-t, --title <title>', 'PR title')
     .option('-b, --body <body>', 'PR description')
     .option('-F, --body-file <path>', 'read the PR description from a file ("-" reads stdin)')
+    .option(
+      '--use-template',
+      'post the repository PR template as the body under --yes or in non-interactive runs'
+    )
     .option('-B, --base <branch>', 'base branch for the PR')
     .option('-H, --head <branch>', 'branch to open the PR from (default: the current branch)')
     .option('-d, --draft', 'create as draft PR')
@@ -509,6 +554,9 @@ Examples:
 
   Agent-friendly (auto-fills title from commit + pushes first):
     $ neo gh pr create --yes --json
+
+  Agent run that posts the repository's PR template as the body:
+    $ neo gh pr create --yes --use-template --json
 `
     )
     .action(

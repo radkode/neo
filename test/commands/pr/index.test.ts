@@ -53,20 +53,14 @@ describe('createPrAliasCommand', () => {
       expect(command.description()).toBe('Create a pull request (alias for gh pr create)');
     });
 
-    it('declares the same option flags as gh pr create', () => {
-      const flags = createPrAliasCommand().options.map((option) => option.flags);
+    it('declares the same option flags as gh pr create', async () => {
+      const { createPrCreateCommand } = await vi.importActual<
+        typeof import('@/commands/gh/pr/create/index.js')
+      >('@/commands/gh/pr/create/index.js');
+      const flags = (command: Command) => command.options.map((option) => option.flags);
 
-      expect(flags).toEqual([
-        '-t, --title <title>',
-        '-b, --body <body>',
-        '-F, --body-file <path>',
-        '-B, --base <branch>',
-        '-H, --head <branch>',
-        '-d, --draft',
-        '-r, --reviewer <reviewers...>',
-        '-l, --label <labels...>',
-        '-w, --web',
-      ]);
+      expect(flags(createPrAliasCommand())).toEqual(flags(createPrCreateCommand()));
+      expect(flags(createPrAliasCommand())).toContain('--use-template');
     });
 
     it('prints examples written in the alias form, not the gh pr create form', () => {
