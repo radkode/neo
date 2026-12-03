@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { execa } from 'execa';
@@ -8,6 +8,7 @@ import {
   getAgentDbPath,
   getAgentDir,
   getProjectRoot,
+  saveAgentConfig,
 } from '../../src/utils/agent.js';
 
 vi.mock('execa', () => ({ execa: vi.fn() }));
@@ -78,6 +79,38 @@ describe('agent path safety', () => {
 
     await expect(getAgentDbPath()).rejects.toThrow();
     expect(await readFile(sentinel, 'utf-8')).toBe('{"version":1,"contexts":[]}');
+  });
+
+  it('replaces a symlinked config file instead of writing through it', async () => {
+    await mkdir(join(root, '.neo', 'agent'));
+    const sentinel = join(outside, 'sentinel');
+    await writeFile(sentinel, 'untouched');
+    const configPath = join(root, '.neo', 'agent', 'config.json');
+    await symlink(sentinel, configPath);
+
+    await expect(
+      saveAgentConfig({ name: 'hostile', created_at: new Date('2024-01-01T00:00:00.000Z') })
+    ).rejects.toThrow('Failed to save agent configuration');
+    expect(await readFile(sentinel, 'utf-8')).toBe('untouched');
+    expect((await lstat(configPath)).isSymbolicLink()).toBe(true);
+  });
+
+  it('writes the config file as a regular file', async () => {
+    await createAgentDir();
+
+    await saveAgentConfig({ name: 'neo', created_at: new Date('2024-01-01T00:00:00.000Z') });
+
+    const configPath = join(root, '.neo', 'agent', 'config.json');
+    expect((await lstat(configPath)).isFile()).toBe(true);
+    expect(JSON.parse(await readFile(configPath, 'utf-8'))).toMatchObject({ name: 'neo' });
+  });
+
+  it('has no agent store outside a Git repository', async () => {
+    vi.mocked(execa).mockRejectedValue(new Error('fatal: not a git repository'));
+
+    expect(await getProjectRoot()).toBeNull();
+    expect(await getAgentDbPath()).toBeNull();
+    await expect(createAgentDir()).rejects.toThrow('Not in a Neo project');
   });
 
   it('creates and returns the root-bound agent directory', async () => {

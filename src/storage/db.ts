@@ -64,6 +64,49 @@ function assertSafeContextDirectories(path: string, allowMissing = false): void 
   }
 }
 
+/**
+ * Atomically replace a file in the agent store without following symlinks.
+ */
+export function writeAgentFileAtomic(path: string, content: string): void {
+  assertSafeContextDirectories(path);
+
+  const tmp = `${path}.${nanoid()}.tmp`;
+  const fd = openSync(
+    tmp,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    0o600
+  );
+  try {
+    try {
+      writeFileSync(fd, content, 'utf-8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+
+    assertSafeContextDirectories(path);
+    try {
+      if (!lstatSync(path).isFile()) {
+        throw new Error(`Unsafe context file: ${path}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new AggregateError([error, cleanupError], 'Failed to clean up context write', {
+          cause: cleanupError,
+        });
+      }
+    }
+    throw error;
+  }
+}
+
 export class ContextDB {
   private constructor(
     private readonly path: string,
@@ -210,42 +253,6 @@ export class ContextDB {
 
   private persist(): void {
     const payload: PersistedShape = { version: 1, contexts: this.contexts };
-    assertSafeContextDirectories(this.path);
-
-    const tmp = `${this.path}.${nanoid()}.tmp`;
-    const fd = openSync(
-      tmp,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-      0o600
-    );
-    try {
-      try {
-        writeFileSync(fd, JSON.stringify(payload, null, 2), 'utf-8');
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-
-      assertSafeContextDirectories(this.path);
-      try {
-        if (!lstatSync(this.path).isFile()) {
-          throw new Error(`Unsafe context file: ${this.path}`);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      renameSync(tmp, this.path);
-    } catch (error) {
-      try {
-        unlinkSync(tmp);
-      } catch (cleanupError) {
-        if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT') {
-          throw new AggregateError([error, cleanupError], 'Failed to clean up context write', {
-            cause: cleanupError,
-          });
-        }
-      }
-      throw error;
-    }
+    writeAgentFileAtomic(this.path, JSON.stringify(payload, null, 2));
   }
 }

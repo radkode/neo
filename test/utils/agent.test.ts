@@ -15,6 +15,10 @@ vi.mock('fs/promises', () => ({
   writeFile: vi.fn(),
 }));
 
+vi.mock('@/storage/db.js', () => ({
+  writeAgentFileAtomic: vi.fn(),
+}));
+
 vi.mock('@/utils/ui.js', () => ({
   ui: {
     error: vi.fn(),
@@ -28,6 +32,7 @@ vi.mock('@/utils/ui.js', () => ({
 import { execa } from 'execa';
 import { access, lstat, mkdir, readFile, writeFile } from 'fs/promises';
 import { ui } from '@/utils/ui.js';
+import { writeAgentFileAtomic } from '@/storage/db.js';
 import {
   getProjectRoot,
   getAgentDir,
@@ -270,11 +275,14 @@ describe('Agent utilities', () => {
 
     it('should save config successfully', async () => {
       mockNeoDir('/path/to/project/.neo');
-      vi.mocked(writeFile).mockResolvedValue(undefined);
 
       await saveAgentConfig(config);
 
-      expect(writeFile).toHaveBeenCalled();
+      expect(writeAgentFileAtomic).toHaveBeenCalledWith(
+        '/path/to/project/.neo/agent/config.json',
+        expect.stringContaining('"created_at": "2024-01-01T00:00:00.000Z"')
+      );
+      expect(writeFile).not.toHaveBeenCalled();
     });
 
     it('should throw when agent dir not found', async () => {
@@ -285,7 +293,9 @@ describe('Agent utilities', () => {
 
     it('should throw on write failure', async () => {
       mockNeoDir('/path/to/project/.neo');
-      vi.mocked(writeFile).mockRejectedValue(new Error('Write failed'));
+      vi.mocked(writeAgentFileAtomic).mockImplementation(() => {
+        throw new Error('Write failed');
+      });
 
       await expect(saveAgentConfig(config)).rejects.toThrow('Failed to save agent configuration');
     });

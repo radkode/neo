@@ -4,6 +4,7 @@ import { join, dirname, basename } from 'path';
 import { execa } from 'execa';
 import type { AgentConfig, RawAgentConfig } from '@/types/agent.js';
 import { ui } from '@/utils/ui.js';
+import { writeAgentFileAtomic } from '@/storage/db.js';
 
 /**
  * Agent directory name within .neo
@@ -200,7 +201,7 @@ export async function saveAgentConfig(config: AgentConfig): Promise<void> {
   };
 
   try {
-    await writeFile(configPath, JSON.stringify(rawConfig, null, 2), 'utf-8');
+    writeAgentFileAtomic(configPath, JSON.stringify(rawConfig, null, 2));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to save agent configuration: ${msg}`, { cause: error });
