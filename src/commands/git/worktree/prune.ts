@@ -31,6 +31,8 @@ export interface WorktreeFacts {
   isPrunable: boolean;
   /** Lives outside the main worktree, e.g. one another tool manages. */
   outsideRepo: boolean;
+  /** Another worktree lives under its path, so removing it would delete that one too. */
+  containsWorktree: boolean;
   isDirty: boolean;
   /** A rebase, merge, cherry-pick, revert or bisect is paused in it. */
   operationInProgress: boolean;
@@ -49,6 +51,7 @@ export type PruneVerdict =
  */
 export function classifyWorktree(facts: WorktreeFacts): PruneVerdict {
   if (facts.outsideRepo) return { action: 'keep', reason: 'outside this repository' };
+  if (facts.containsWorktree) return { action: 'keep', reason: 'another worktree lives inside it' };
   if (facts.isLocked) return { action: 'keep', reason: 'locked' };
   if (facts.isDirty) return { action: 'keep', reason: 'uncommitted or untracked changes' };
   if (facts.operationInProgress) {
@@ -230,9 +233,18 @@ async function patchEquivalent(defaultRef: string, head: string): Promise<boolea
 
 async function gatherFacts(
   wt: WorktreeInfo & { isPrunable: boolean },
-  ctx: { defaultRef: string; mainRoot: string; cwds: string[] | null; githubRepo: string | null }
+  ctx: {
+    defaultRef: string;
+    mainRoot: string;
+    cwds: string[] | null;
+    githubRepo: string | null;
+    worktreeRoots: string[];
+  }
 ): Promise<WorktreeFacts> {
   const root = await canonicalPath(wt.path);
+  const containsWorktree = ctx.worktreeRoots.some(
+    (other) => other !== root && isInside(other, root)
+  );
   const status = await execa(
     'git',
     ['-C', wt.path, 'status', '--porcelain', '--untracked-files=all'],
@@ -269,6 +281,7 @@ async function gatherFacts(
     isLocked: wt.isLocked,
     isPrunable: wt.isPrunable,
     outsideRepo: !isInside(root, ctx.mainRoot),
+    containsWorktree,
     isDirty,
     operationInProgress: await operationInProgress(wt.path),
     inUse,
@@ -329,11 +342,18 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
     const githubRepo = github ? await originGitHubRepo() : null;
     const protectedBranches = new Set([defaultBranch, 'main', 'master']);
     const cwds = candidates.length > 0 ? await listProcessCwds() : [];
+    const worktreeRoots = await Promise.all(candidates.map((wt) => canonicalPath(wt.path)));
 
     const plan: PrunePlanEntry[] = [];
     let githubFailures = 0;
     for (const wt of candidates) {
-      const facts = await gatherFacts(wt, { defaultRef, mainRoot, cwds, githubRepo });
+      const facts = await gatherFacts(wt, {
+        defaultRef,
+        mainRoot,
+        cwds,
+        githubRepo,
+        worktreeRoots,
+      });
       if (facts.pullRequests === null) githubFailures += 1;
       plan.push({
         path: wt.path,
@@ -429,11 +449,8 @@ export async function executeWorktreePrune(options: PruneOptions): Promise<Resul
       staleMetadata,
     });
 
-    if (failed.length > 0) {
-      return failure(
-        GitErrors.unknown('worktree prune', new Error(`${failed.length} worktree(s) not removed`))
-      );
-    }
+    // The payload above already lists each failure; only the exit code is left to set.
+    if (failed.length > 0) process.exitCode = 1;
     return success(undefined);
   } catch (error) {
     if (isNotGitRepository(error)) {

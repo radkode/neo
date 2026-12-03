@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
@@ -39,12 +39,15 @@ async function commit(cwd: string, file: string, content: string): Promise<void>
 }
 
 async function prune(repo: string, ...flags: string[]) {
-  const { stdout } = await execa(
+  const { stdout, exitCode } = await execa(
     process.execPath,
     ['--import', tsxImport, cliPath, '--json', 'git', 'worktree', 'prune', '--no-github', ...flags],
-    { cwd: repo, env }
+    { cwd: repo, env, reject: false }
   );
-  return JSON.parse(stdout) as {
+  return { exitCode, ...JSON.parse(stdout) } as {
+    exitCode: number;
+    ok: boolean;
+    failed: Array<{ path: string; error: string }>;
     applied: boolean;
     plan: Array<{ path: string; action: string; reason: string }>;
     removed: Array<{ path: string; branch: string | null; branchDeleted: boolean }>;
@@ -85,7 +88,17 @@ async function fixture() {
   await git(wt('evil-merge'), 'commit', '-q', '--no-edit');
   await git(repo, 'worktree', 'remove', wt('evil-side'));
 
+  // nest: merged itself, but holds a dirty worktree under its ignored .worktrees/
+  await add('nest');
+  await commit(wt('nest'), '.gitignore', '.worktrees/\n');
+  await commit(wt('nest'), 'nest.txt', 'nest\n');
+  await mkdir(join(wt('nest'), '.worktrees'));
+  const nested = join(wt('nest'), '.worktrees', 'inner');
+  await git(repo, 'worktree', 'add', '-q', '-b', 'inner', nested, 'main');
+  await writeFile(join(nested, 'base.txt'), 'inner edit\n');
+
   await git(repo, 'merge', '-q', '--ff-only', 'merged');
+  await git(repo, 'merge', '-q', '--no-edit', 'nest');
   await git(repo, 'cherry-pick', 'rebased');
   await git(repo, 'cherry-pick', 'evil-merge^1', 'evil-side');
   await git(repo, 'push', '-q', 'origin', 'main');
@@ -102,7 +115,7 @@ async function fixture() {
 
   sleeper = spawn('sleep', ['60'], { cwd: wt('busy'), stdio: 'ignore' });
 
-  return { repo, wt };
+  return { repo, wt, nested };
 }
 
 describe('neo git worktree prune (real repository)', () => {
@@ -135,12 +148,17 @@ describe('neo git worktree prune (real repository)', () => {
       bisecting: 'keep',
       'evil-merge': 'keep',
       unmerged: 'keep',
+      nest: 'keep',
+      inner: 'keep',
     });
+    expect(result.plan.find((entry) => entry.path.endsWith('/nest'))?.reason).toBe(
+      'another worktree lives inside it'
+    );
     expect(existsSync(wt('merged'))).toBe(true);
   }, 60_000);
 
   it('--yes removes merged worktrees and their branches and keeps the rest', async () => {
-    const { repo, wt } = await fixture();
+    const { repo, wt, nested } = await fixture();
 
     const result = await prune(repo, '--yes');
 
@@ -159,9 +177,11 @@ describe('neo git worktree prune (real repository)', () => {
       'bisecting',
       'evil-merge',
       'unmerged',
+      'nest',
     ]) {
       expect(existsSync(wt(kept))).toBe(true);
     }
+    expect(existsSync(join(nested, 'base.txt'))).toBe(true);
     const branches = (await git(repo, 'branch', '--format=%(refname:short)')).split('\n').sort();
     expect(branches).toEqual([
       'bisecting',
@@ -169,10 +189,28 @@ describe('neo git worktree prune (real repository)', () => {
       'dirty',
       'evil-merge',
       'evil-side',
+      'inner',
       'locked',
       'main',
+      'nest',
       'unmerged',
       'untracked',
     ]);
+  }, 60_000);
+
+  it('reports a failed removal in its one JSON document and exits 1', async () => {
+    const { repo, wt } = await fixture();
+    await chmod(wt('merged'), 0o555);
+
+    try {
+      const result = await prune(repo, '--yes');
+
+      expect(result.exitCode).toBe(1);
+      expect(result.ok).toBe(false);
+      expect(result.failed.map((entry) => entry.path.split('/').pop())).toEqual(['merged']);
+      expect(result.removed.map((entry) => entry.branch)).toEqual(['rebased']);
+    } finally {
+      await chmod(wt('merged'), 0o755);
+    }
   }, 60_000);
 });
