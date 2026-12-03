@@ -338,4 +338,31 @@ describe.skipIf(process.platform === 'win32')('work finish worktree integration'
       fixture.initialCommit
     );
   }, 30_000);
+
+  it('keeps a branch that advanced past the head of its merged PR', async () => {
+    const fixture = await createFixture();
+    await writeFile(join(fixture.featurePath, 'follow-up.txt'), 'unmerged\n');
+    await git(fixture.featurePath, ['add', 'follow-up.txt'], fixture.env);
+    await git(fixture.featurePath, ['commit', '-m', 'follow-up'], fixture.env);
+    const advancedTip = await git(fixture.featurePath, ['rev-parse', 'HEAD'], fixture.env);
+    const fakeBin = (fixture.env['PATH'] ?? '').split(delimiter)[0]!;
+    const pr = {
+      state: 'MERGED',
+      url: 'https://github.com/o/r/pull/5',
+      headRefOid: fixture.featureCommit,
+      baseRefName: 'main',
+    };
+    await writeFile(join(fakeBin, 'gh'), `#!/bin/sh\necho '${JSON.stringify([pr])}'\n`);
+
+    await expect(runFinish(fixture.featurePath, ['--base', 'main'], fixture.env)).rejects.toThrow(
+      /not merged: local tip/
+    );
+
+    expect(await git(fixture.repoPath, ['rev-parse', 'jacek/finished'], fixture.env)).toBe(
+      advancedTip
+    );
+    expect(await git(fixture.featurePath, ['branch', '--show-current'], fixture.env)).toBe(
+      'jacek/finished'
+    );
+  }, 30_000);
 });

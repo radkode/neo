@@ -37,6 +37,11 @@ vi.mock('@/utils/ui.js', () => ({
   },
 }));
 
+vi.mock('@/utils/merge-evidence.js', () => ({
+  findMergeEvidence: vi.fn(),
+  deleteBranchAt: vi.fn(),
+}));
+
 vi.mock('@/utils/validation.js', () => ({
   validate: vi.fn((_schema, value) => value),
   isValidationError: vi.fn().mockReturnValue(false),
@@ -45,6 +50,7 @@ vi.mock('@/utils/validation.js', () => ({
 import { execa } from 'execa';
 import { select, checkbox, confirm } from '@inquirer/prompts';
 import { ui } from '@/utils/ui.js';
+import { deleteBranchAt, findMergeEvidence } from '@/utils/merge-evidence.js';
 
 describe('git branch command', () => {
   let consoleLogSpy: ReturnType<typeof vi.spyOn>;
@@ -323,63 +329,48 @@ describe('git branch command', () => {
       expect(confirm).not.toHaveBeenCalled();
     });
 
-    it('should handle unmerged branch with squash merge detection', async () => {
-      // Mock git rev-parse
-      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '.git' }));
-
-      // Mock git branch -vv
+    it('deletes an unmerged-looking branch only at the tip a merged PR proves', async () => {
+      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '.git' })); // rev-parse
       vi.mocked(execa).mockResolvedValueOnce(
-        execaResult({
-          stdout: '* main abc123 [origin/main] Initial\n  old-feature def456 Old',
-        })
-      );
-
-      // Mock delete all action and confirmation
+        execaResult({ stdout: '* main abc123 [origin/main] Initial\n  old-feature def456 Old' })
+      ); // branch -vv
       vi.mocked(select).mockResolvedValueOnce('delete_all');
       vi.mocked(confirm).mockResolvedValueOnce(true);
-
-      // Mock branch deletion fails with "not fully merged"
-      const unmergedError = new Error('not fully merged');
-      vi.mocked(execa).mockRejectedValueOnce(unmergedError);
-
-      // Mock squash merge detection - show-ref for main
-      vi.mocked(execa).mockResolvedValueOnce(
-        execaResult({
-          stdout: 'refs/heads/main',
-        })
-      );
-
-      // Mock merge-base
-      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: 'abc123' }));
-
-      // Mock diff (branch content)
-      vi.mocked(execa).mockResolvedValueOnce(
-        execaResult({
-          stdout: '+added line\n-removed line',
-        })
-      );
-
-      // Mock rev-list (recent commits)
-      vi.mocked(execa).mockResolvedValueOnce(
-        execaResult({
-          stdout: 'commit1\ncommit2',
-        })
-      );
-
-      // Mock git show for each commit
-      vi.mocked(execa).mockResolvedValueOnce(
-        execaResult({
-          stdout: '+added line\n-removed line',
-        })
-      );
-
-      // Mock force delete after squash merge detection
-      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '' }));
+      vi.mocked(execa).mockRejectedValueOnce(new Error('not fully merged')); // branch -d
+      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '' })); // show-ref main
+      vi.mocked(findMergeEvidence).mockResolvedValueOnce({
+        merged: true,
+        tip: 'd'.repeat(40),
+        prUrl: 'https://github.com/o/r/pull/9',
+      });
 
       const { executeBranch } = await import('../../../src/commands/git/branch/index.js');
       const result = await executeBranch({});
 
       expect(result.success).toBe(true);
+      expect(findMergeEvidence).toHaveBeenCalledWith('old-feature', 'main', 'main');
+      expect(deleteBranchAt).toHaveBeenCalledWith('old-feature', 'd'.repeat(40));
+      expect(execa).not.toHaveBeenCalledWith('git', ['branch', '-D', 'old-feature']);
+    });
+
+    it('skips an unmerged branch without proof instead of force-deleting it', async () => {
+      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '.git' })); // rev-parse
+      vi.mocked(execa).mockResolvedValueOnce(
+        execaResult({ stdout: '* main abc123 [origin/main] Initial\n  old-feature def456 Old' })
+      ); // branch -vv
+      vi.mocked(select).mockResolvedValueOnce('delete_all');
+      vi.mocked(confirm).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      vi.mocked(execa).mockRejectedValueOnce(new Error('not fully merged')); // branch -d
+      vi.mocked(execa).mockResolvedValueOnce(execaResult({ stdout: '' })); // show-ref main
+      vi.mocked(findMergeEvidence).mockResolvedValueOnce({ merged: null, tip: 'd'.repeat(40) });
+
+      const { executeBranch } = await import('../../../src/commands/git/branch/index.js');
+      const result = await executeBranch({});
+
+      expect(result.success).toBe(true);
+      expect(deleteBranchAt).not.toHaveBeenCalled();
+      expect(execa).not.toHaveBeenCalledWith('git', ['branch', '-D', 'old-feature']);
+      expect(ui.info).toHaveBeenCalledWith('Skipped branch "old-feature" (unmerged changes)');
     });
   });
 });
