@@ -7,6 +7,10 @@ on:
   # Filtering on [main] silently gave stacked PRs zero checks.
   pull_request:
 
+# Nothing here writes; without this a bot-opened PR's run inherits the repo's default token.
+permissions:
+  contents: read
+
 jobs:
   changeset-check:
     name: Changeset Check
