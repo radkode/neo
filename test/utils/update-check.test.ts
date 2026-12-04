@@ -147,6 +147,8 @@ describe('notifyIfCliUpdateAvailable', () => {
     await notifyIfCliUpdateAvailable();
 
     expect(mocks.ui.warn).toHaveBeenCalledTimes(1);
+    // neo update targets the install that is running; a fixed npm command would add a second copy.
+    expect(mocks.ui.warn).toHaveBeenCalledWith(expect.stringContaining('(run: neo update)'));
     expect(mocks.ui.muted).toHaveBeenCalledTimes(1);
   });
 });

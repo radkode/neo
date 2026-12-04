@@ -4,7 +4,7 @@ import { logger } from '@/utils/logger.js';
 import { ui } from '@/utils/ui.js';
 
 const UPDATE_CHECK_INTERVAL_MS = 1000 * 60 * 60 * 24;
-const UPDATE_COMMAND = 'npm install -g @radkode/neo@latest';
+const UPDATE_COMMAND = 'neo update';
 const UPDATE_PACKAGE_NAME = '@radkode/neo';
 
 export interface UpdateCheckResult {
