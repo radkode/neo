@@ -189,7 +189,7 @@ neo config profile create work   # Create/switch profiles
 
 ### `neo update`
 
-Self-update with your detected package manager.
+Self-update the copy of neo you are running, with the package manager that installed it (a global npm, pnpm or Yarn install). After installing, it checks that the `neo` on your PATH reports the new version and lists any other copies that shadow it.
 
 ```bash
 neo update                # Update to latest

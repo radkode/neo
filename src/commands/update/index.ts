@@ -7,13 +7,21 @@ import { ui } from '@/utils/ui.js';
 import { validate } from '@/utils/validation.js';
 import { updateOptionsSchema } from '@/types/schemas.js';
 import type { UpdateOptions } from '@/types/schemas.js';
-import type { PackageManager } from '@/types/index.js';
 import { compareVersions, fetchLatestCliVersion } from '@/utils/update-check.js';
 import { getRuntimeContext } from '@/utils/runtime-context.js';
 import { emitJson } from '@/utils/output.js';
 import { NonInteractiveError } from '@/utils/prompt.js';
 import { CommandError, ErrorCategory } from '@/core/errors/index.js';
 import { runAction } from '@/utils/run-action.js';
+import {
+  buildInstallCommand,
+  checkNeoOnPath,
+  formatInstallCommand,
+  inNeutralDirectory,
+  resolveRunningInstall,
+  RUNNING_PACKAGE_ROOT,
+} from '@/utils/self-install.js';
+import type { InstallCommand } from '@/utils/self-install.js';
 
 /**
  * Get the current version from package.json
@@ -40,53 +48,19 @@ async function getLatestVersion(): Promise<string> {
 }
 
 /**
- * Detect which package manager is being used
+ * Run the install into the directory this CLI is running from, from a neutral working
+ * directory so the caller's lockfile and package-manager config cannot change the target.
  */
-async function detectPackageManager(): Promise<PackageManager> {
-  // Check for lock files
-  try {
-    await execa('ls', ['pnpm-lock.yaml']);
-    return 'pnpm';
-  } catch {
-    // pnpm-lock.yaml not found
-  }
-
-  try {
-    await execa('ls', ['yarn.lock']);
-    return 'yarn';
-  } catch {
-    // yarn.lock not found
-  }
-
-  // Default to npm
-  return 'npm';
-}
-
-/**
- * Execute the update command for the detected package manager
- */
-async function executeUpdate(packageManager: PackageManager, force: boolean): Promise<void> {
-  const commands: Record<PackageManager, string[]> = {
-    npm: ['install', '-g', '@radkode/neo@latest'],
-    pnpm: ['add', '-g', '@radkode/neo@latest'],
-    yarn: ['global', 'add', '@radkode/neo@latest'],
-  };
-
-  if (force) {
-    // Add force flag for npm and pnpm
-    if (packageManager === 'npm') {
-      commands.npm.push('--force');
-    } else if (packageManager === 'pnpm') {
-      commands.pnpm.push('--force');
-    }
-  }
-
+async function executeUpdate(install: InstallCommand): Promise<void> {
   // The child's stdout would otherwise pollute our JSON channel. Forward it
   // to our stderr so the human still sees install progress, but the data
   // channel stays clean. stdin is ignored — there's nothing to prompt for.
-  await execa(packageManager, commands[packageManager], {
-    stdio: ['ignore', process.stderr, process.stderr],
-  });
+  await inNeutralDirectory((cwd) =>
+    execa(install.command, install.args, {
+      cwd,
+      stdio: ['ignore', process.stderr, process.stderr],
+    })
+  );
 }
 
 export function createUpdateCommand(): Command {
@@ -184,6 +158,29 @@ export function createUpdateCommand(): Command {
           return;
         }
 
+        const install = await resolveRunningInstall();
+        if (!install) {
+          throw new CommandError(
+            'neo update can only replace a global npm, pnpm or Yarn install of neo.',
+            'update',
+            {
+              code: 'UPDATE_UNKNOWN_INSTALL',
+              category: ErrorCategory.CONFIGURATION,
+              context: { packageRoot: RUNNING_PACKAGE_ROOT },
+              suggestions: [
+                `This neo runs from ${RUNNING_PACKAGE_ROOT}; update it the way it was installed`,
+              ],
+            }
+          );
+        }
+        const installCommand = buildInstallCommand(
+          install,
+          latestVersion,
+          validatedOptions.force || false
+        );
+        const installCmd = formatInstallCommand(installCommand);
+        logger.debug(`Running install at ${install.packageRoot} (${install.manager})`);
+
         if (!validatedOptions.force && comparison !== 0) {
           const rtCtx = getRuntimeContext();
           let confirm: boolean;
@@ -208,49 +205,65 @@ export function createUpdateCommand(): Command {
           }
         }
 
-        const updateSpinner = ui.spinner('Detecting package manager');
+        const { manager: packageManager } = install;
+        const updateSpinner = ui.spinner(`Updating via ${packageManager}...`);
         updateSpinner.start();
-        const packageManager = await detectPackageManager();
-        updateSpinner.text = `Updating via ${packageManager}...`;
-
-        logger.debug(`Using package manager: ${packageManager}`);
 
         try {
-          await executeUpdate(packageManager, validatedOptions.force || false);
-          updateSpinner.succeed(`Successfully updated to version ${latestVersion}!`);
-
-          emitJson({
-            ok: true,
-            command: 'update',
-            from: currentVersion,
-            to: latestVersion,
-            packageManager,
-          });
-
-          ui.muted('Run neo --version to verify the installation');
+          await executeUpdate(installCommand);
         } catch (error: unknown) {
           updateSpinner.fail('Update failed');
 
           const errorMessage = error instanceof Error ? error.message : String(error);
-          const installCmd = `${packageManager} ${packageManager === 'npm' ? 'install' : 'add'} -g @radkode/neo@latest`;
           const cause = error instanceof Error ? { originalError: error } : {};
 
           if (errorMessage.includes('EACCES') || errorMessage.includes('permission denied')) {
             throw new CommandError('Permission denied.', 'update', {
               code: 'UPDATE_PERMISSION_DENIED',
               category: ErrorCategory.PERMISSION,
-              context: { packageManager },
-              suggestions: [`Try running with sudo: sudo ${installCmd}`],
+              context: { packageManager, packageRoot: install.packageRoot },
+              suggestions: [
+                packageManager === 'npm'
+                  ? `Try running with sudo: sudo ${installCmd}`
+                  : `Check that you own ${install.packageRoot}, then run: ${installCmd}`,
+              ],
               ...cause,
             });
           }
           throw new CommandError(`Update failed: ${errorMessage}`, 'update', {
             code: 'UPDATE_INSTALL_FAILED',
-            context: { packageManager },
+            context: { packageManager, packageRoot: install.packageRoot },
             suggestions: [`Try updating manually: ${installCmd}`],
             ...cause,
           });
         }
+
+        updateSpinner.succeed(`Successfully updated to version ${latestVersion}!`);
+
+        const onPath = await checkNeoOnPath();
+        const pathUpdated = onPath.version === latestVersion;
+        if (!pathUpdated) {
+          const [first, ...others] = onPath.launchers;
+          ui.warn(
+            first
+              ? `The neo on your PATH (${first}) reports ${onPath.version ?? 'no version'}, not ${latestVersion}`
+              : 'No neo found on your PATH'
+          );
+          if (others.length > 0) {
+            ui.muted(`Other neo launchers on your PATH: ${others.join(', ')}`);
+          }
+        }
+
+        emitJson({
+          ok: true,
+          command: 'update',
+          from: currentVersion,
+          to: latestVersion,
+          packageManager,
+          packageRoot: install.packageRoot,
+          pathVersion: onPath.version,
+          pathUpdated,
+        });
       })
     );
 
