@@ -33,13 +33,16 @@ async function link(target: string, ...segments: string[]): Promise<string> {
   return path;
 }
 
-/** Answer `<manager> ...` with stdout per manager; managers left out are not on PATH. */
+const QUERIES: Record<string, string> = { pnpm: 'pnpm root -g', yarn: 'yarn global dir' };
+
+/** Answer each manager's global-dir query; managers left out are not on PATH. */
 function managers(outputs: Record<string, string>) {
   vi.mocked(which).mockImplementation((async (cmd: string) =>
     cmd in outputs ? `/bin/${cmd}` : null) as never);
-  vi.mocked(execa).mockImplementation((async (cmd: string) => ({
-    stdout: outputs[cmd] ?? '',
-  })) as never);
+  vi.mocked(execa).mockImplementation((async (cmd: string, args: string[]) => {
+    if ([cmd, ...args].join(' ') !== QUERIES[cmd]) throw new Error(`unexpected ${cmd} ${args}`);
+    return { stdout: outputs[cmd] ?? '' };
+  }) as never);
 }
 
 beforeEach(async () => {
@@ -127,6 +130,18 @@ describe('resolveRunningInstall', () => {
     }
   );
 
+  it.each([
+    ['mise', ['mise', 'installs', 'npm-radkode-neo', '1.13.1', 'lib']],
+    ['Volta', ['.volta', 'tools', 'image', 'packages', '@radkode', 'neo', 'lib']],
+  ])('leaves a %s-managed npm prefix to that tool', async (_tool, segments) => {
+    const real = await makePackage(...segments, ...PKG);
+    await mkdir(join(root, ...segments.slice(0, -1), 'bin'), { recursive: true });
+    await writeFile(join(root, ...segments.slice(0, -1), 'bin', 'neo'), '');
+    managers({});
+
+    await expect(resolveRunningInstall(real)).resolves.toBeNull();
+  });
+
   it('returns null when the package root does not exist', async () => {
     managers({});
     await expect(resolveRunningInstall(join(root, 'missing'))).resolves.toBeNull();
@@ -198,6 +213,13 @@ describe('checkNeoOnPath', () => {
       launchers: ['/a/neo', '/b/neo'],
     });
     expect(execa).toHaveBeenCalledWith('/a/neo', ['--version'], expect.any(Object));
+  });
+
+  it('lists a launcher once when PATH repeats its directory', async () => {
+    vi.mocked(which).mockResolvedValue(['/a/neo', '/a/neo', '/b/neo'] as never);
+    vi.mocked(execa).mockResolvedValue({ stdout: '1.0.0' } as never);
+
+    await expect(checkNeoOnPath()).resolves.toMatchObject({ launchers: ['/a/neo', '/b/neo'] });
   });
 
   it('reports no version when neo is not on PATH or fails to run', async () => {

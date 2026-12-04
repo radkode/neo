@@ -111,6 +111,12 @@ function isInstalledPackagePath(packageRoot: string): boolean {
   );
 }
 
+/** Tool managers that install with npm into a private prefix and track the version themselves. */
+const MANAGED_INSTALL_PATTERNS = [
+  /[\\/]mise[\\/]installs[\\/]npm-/,
+  /[\\/]\.volta[\\/]tools[\\/]image[\\/]packages[\\/]/,
+];
+
 /** npm installs globals at <prefix>/lib/node_modules (POSIX) or <prefix>/node_modules (Windows). */
 async function npmPrefixFor(packageRoot: string): Promise<string | null> {
   const nodeModules = dirname(dirname(packageRoot));
@@ -133,6 +139,7 @@ export async function resolveRunningInstall(
   const realRoot = await realpathOrNull(packageRoot);
   // An installed copy lives at node_modules/@radkode/neo; a linked checkout does not.
   if (!realRoot || !isInstalledPackagePath(realRoot)) return null;
+  if (MANAGED_INSTALL_PATTERNS.some((pattern) => pattern.test(realRoot))) return null;
 
   return inNeutralDirectory(async (cwd) => {
     if (await isPnpmGlobal(realRoot, cwd)) {
@@ -193,7 +200,8 @@ export interface PathCheck {
 
 /** What a fresh shell will run when the user types `neo`. */
 export async function checkNeoOnPath(): Promise<PathCheck> {
-  const launchers = [...((await which('neo', { all: true, nothrow: true })) ?? [])];
+  // PATH often lists a directory twice; one launcher is not a second install.
+  const launchers = [...new Set((await which('neo', { all: true, nothrow: true })) ?? [])];
   const first = launchers[0];
   if (!first) return { version: null, launchers };
 

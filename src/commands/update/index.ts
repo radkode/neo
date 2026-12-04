@@ -54,11 +54,13 @@ async function getLatestVersion(): Promise<string> {
 async function executeUpdate(install: InstallCommand): Promise<void> {
   // The child's stdout would otherwise pollute our JSON channel. Forward it
   // to our stderr so the human still sees install progress, but the data
-  // channel stays clean. stdin is ignored — there's nothing to prompt for.
+  // channel stays clean. stderr is also captured so a failure can be classified.
   await inNeutralDirectory((cwd) =>
     execa(install.command, install.args, {
       cwd,
-      stdio: ['ignore', process.stderr, process.stderr],
+      stdin: 'ignore',
+      stdout: process.stderr,
+      stderr: ['pipe', 'inherit'],
     })
   );
 }
@@ -215,9 +217,10 @@ export function createUpdateCommand(): Command {
           updateSpinner.fail('Update failed');
 
           const errorMessage = error instanceof Error ? error.message : String(error);
+          const installerOutput = `${errorMessage}\n${String((error as { stderr?: unknown })?.stderr ?? '')}`;
           const cause = error instanceof Error ? { originalError: error } : {};
 
-          if (errorMessage.includes('EACCES') || errorMessage.includes('permission denied')) {
+          if (/EACCES|permission denied/i.test(installerOutput)) {
             throw new CommandError('Permission denied.', 'update', {
               code: 'UPDATE_PERMISSION_DENIED',
               category: ErrorCategory.PERMISSION,

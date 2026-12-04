@@ -75,7 +75,12 @@ import { ui } from '@/utils/ui.js';
 import { fetchLatestCliVersion, compareVersions } from '@/utils/update-check.js';
 import { checkNeoOnPath, resolveRunningInstall } from '@/utils/self-install.js';
 
-const installOptions = { cwd: NEUTRAL_CWD, stdio: ['ignore', process.stderr, process.stderr] };
+const installOptions = {
+  cwd: NEUTRAL_CWD,
+  stdin: 'ignore',
+  stdout: process.stderr,
+  stderr: ['pipe', 'inherit'],
+};
 
 describe('createUpdateCommand', () => {
   let exitMock: ReturnType<typeof mockProcessExit>;
@@ -528,6 +533,39 @@ describe('createUpdateCommand', () => {
               'Try running with sudo: sudo npm install -g --prefix /usr/local @radkode/neo@2.0.0',
             ],
             context: { packageManager: 'npm', packageRoot: NPM_INSTALL.packageRoot },
+          },
+        });
+      } finally {
+        stdoutWriteSpy.mockRestore();
+      }
+    });
+
+    it('should classify an installer EACCES from its captured stderr and advise pnpm users without sudo', async () => {
+      vi.mocked(fetchLatestCliVersion).mockResolvedValue('2.0.0');
+      vi.mocked(compareVersions).mockReturnValue(1);
+      vi.mocked(resolveRunningInstall).mockResolvedValue(PNPM_INSTALL);
+      setRuntimeContext(buildRuntimeContext({ json: true, yes: true }));
+      // A real installer failure: the message names only the command; the cause is on stderr.
+      vi.mocked(execa).mockRejectedValueOnce(
+        Object.assign(
+          new Error('Command failed with exit code 1: pnpm add -g @radkode/neo@2.0.0'),
+          {
+            stderr: 'ERR_PNPM_EACCES  EACCES: permission denied, mkdir',
+          }
+        )
+      );
+      const stdoutWriteSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+
+      try {
+        const { createUpdateCommand } = await import('../../src/commands/update/index.js');
+        await createUpdateCommand().parseAsync([], { from: 'user' });
+
+        expect(JSON.parse(String(stdoutWriteSpy.mock.calls[0]?.[0]))).toMatchObject({
+          error: {
+            code: 'UPDATE_PERMISSION_DENIED',
+            suggestions: [
+              `Check that you own ${PNPM_INSTALL.packageRoot}, then run: pnpm add -g @radkode/neo@2.0.0`,
+            ],
           },
         });
       } finally {
